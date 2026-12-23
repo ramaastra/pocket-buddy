@@ -261,8 +261,9 @@ async function submitSignIn(password) {
   await fillInput('input[autocomplete="current-password"]', password);
   await clickButton('Sign in');
   await waitForPage('signed-in overview', `location.pathname === '/' && document.body.innerText.includes('Overview')`, 20000);
+  await navigate(`${webOrigin}/`, '/');
   const status = await evaluate(`fetch(${JSON.stringify(`${apiOrigin}/api/auth/me`)}, { credentials: 'include' }).then((response) => response.status)`);
-  check(status === 200, 'signed-in session is active in the browser');
+  check(status === 200, 'signed-in session persists after a page reload');
 }
 
 try {
@@ -290,10 +291,15 @@ try {
   await clickButton('Verify and create account');
   await waitForPage('email verified confirmation', `document.body.innerText.includes('Email verified')`);
   pass('verification email link completed in browser');
+  stage = 'verification token reuse';
+  await navigate(verification.link, '/verify-email');
+  await waitForPage('used verification token rejected', `document.body.innerText.includes('Link expired or invalid')`);
+  pass('used verification token rejected');
   await clickLink('/sign-in');
+  await submitSignIn(firstPassword);
 
   stage = 'password reset request';
-  await clickLink('/forgot-password');
+  await navigate(`${webOrigin}/forgot-password`, '/forgot-password');
   await fillInput('input[autocomplete="email"]', email);
   await clickButton('Send reset link');
   await waitForPage('reset inbox confirmation', `document.body.innerText.includes('Check your inbox')`);
@@ -309,6 +315,12 @@ try {
   await clickButton('Save new password');
   await waitForPage('password changed confirmation', `document.body.innerText.includes('Password changed')`);
   pass('password-reset email link completed in browser');
+  stage = 'password-reset token reuse';
+  await navigate(reset.link, '/reset-password');
+  await waitForPage('used reset token rejected', `document.body.innerText.includes('Link expired or invalid')`);
+  pass('used password-reset token rejected');
+  const revokedStatus = await evaluate(`fetch(${JSON.stringify(`${apiOrigin}/api/auth/me`)}, { credentials: 'include' }).then((response) => response.status)`);
+  check(revokedStatus === 401, 'password reset revoked the prior session');
 
   stage = 'sign-in after password reset';
   await clickLink('/sign-in');
@@ -320,7 +332,8 @@ try {
   await waitForPage('account security page', `document.body.innerText.includes('Account security')`);
   await clickButton('Sign out');
   await waitForPage('final signed-out state', `location.pathname === '/sign-in' && document.body.innerText.includes('Sign in')`);
-  pass('final sign-out completed');
+  const loggedOutStatus = await evaluate(`fetch(${JSON.stringify(`${apiOrigin}/api/auth/me`)}, { credentials: 'include' }).then((response) => response.status)`);
+  check(loggedOutStatus === 401, 'logout revoked the session');
 } catch (error) {
   console.error(`FAIL ${stage}: ${error.message}`);
   process.exitCode = 1;

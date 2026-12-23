@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  pull_request:
+    paths:
+      - "apps/web/**"
+      - "services/api/**"
+      - "scripts/test-auth-browser.*"
+      - "docker-compose.yml"
+      - "package.json"
+      - "package-lock.json"
+      - "docs/**"
+      - ".github/workflows/**"
+      - ".github/dependabot.yml"
+  push:
+    branches:
+      - "**"
+    paths:
+      - "apps/web/**"
+      - "services/api/**"
+      - "scripts/test-auth-browser.*"
+      - "docker-compose.yml"
+      - "package.json"
+      - "package-lock.json"
+      - "docs/**"
+      - ".github/workflows/**"
+      - ".github/dependabot.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Quality gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      COMPOSE_PROJECT_NAME: pocket-buddy-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      TEST_DATABASE_URL: postgres://pocket_buddy:local_dev_only@127.0.0.1:5432/pocket_buddy_test?sslmode=disable
+      TEST_MAILPIT: "true"
+      TEST_MAILPIT_API_URL: http://127.0.0.1:8025/api/v1
+      MAILPIT_HOST: 127.0.0.1
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: services/api/go.mod
+          cache-dependency-path: services/api/go.sum
+
+      - name: Start isolated PostgreSQL and Mailpit
+        run: docker compose --env-file /dev/null up --detach --wait db mailpit
+
+      - name: Create disposable integration-test database
+        run: docker compose --env-file /dev/null exec --no-TTY db createdb -U pocket_buddy pocket_buddy_test
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Lint frontend
+        run: npm run --workspace @pocket-buddy/web lint
+
+      - name: Type-check frontend
+        run: npm run --workspace @pocket-buddy/web typecheck
+
+      - name: Run frontend unit tests
+        run: npm test --workspace @pocket-buddy/web
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
+      - name: Build Next.js production app
+        run: npm run build --workspace @pocket-buddy/web
+
+      - name: Validate OpenNext Cloudflare build
+        env:
+          API_ORIGIN: https://ci-api.invalid
+        run: npm run cf:build --workspace @pocket-buddy/web
+
+      - name: Run Go unit and PostgreSQL integration tests
+        working-directory: services/api
+        run: go test -count=1 ./...
+
+      - name: Run go vet
+        working-directory: services/api
+        run: go vet ./...
+
+      - name: Scan Go dependencies for known vulnerabilities
+        working-directory: services/api
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Build local API for browser lifecycle test
+        working-directory: services/api
+        run: go build -o "$RUNNER_TEMP/pocket-buddy-api" ./cmd/server
+
+      - name: Start local API and frontend
+        env:
+          DATABASE_URL: postgres://pocket_buddy:local_dev_only@127.0.0.1:5432/pocket_buddy?sslmode=disable
+          WEB_ORIGIN: http://localhost:3000
+          MAIL_PROVIDER: mailpit
+          PORT: "8080"
+        run: |
+          "$RUNNER_TEMP/pocket-buddy-api" >"$RUNNER_TEMP/pocket-buddy-api.log" 2>&1 &
+          NEXT_PUBLIC_API_URL=http://localhost:8080 npm run dev --workspace @pocket-buddy/web >"$RUNNER_TEMP/pocket-buddy-web.log" 2>&1 &
+          for attempt in {1..60}; do
+            if curl --fail --silent http://localhost:8080/api/health >/dev/null \
+              && curl --fail --silent http://localhost:3000/sign-up >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/pocket-buddy-api.log"
+          cat "$RUNNER_TEMP/pocket-buddy-web.log"
+          exit 1
+
+      - name: Run browser account lifecycle test through Mailpit
+        env:
+          TEST_EMAIL: pocket-buddy-ci-${{ github.run_id }}-${{ github.run_attempt }}@example.test
+        run: scripts/test-auth-browser.sh
+
+      - name: Stop isolated test services and remove their database volume
+        if: always()
+        run: docker compose --env-file /dev/null down --volumes --remove-orphans
+
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan repository history for secrets
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
