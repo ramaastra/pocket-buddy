@@ -66,10 +66,10 @@ The Gmail API integration remains available for operators who have a production-
 
 ## 4. Configure Cloudflare
 
-1. The exact OpenNext and Wrangler versions are recorded in `apps/web/package.json` and the root lockfile. From the repository root run `npm ci`.
-2. From `apps/web`, build with `API_ORIGIN=https://<render-service>.onrender.com npm run cf:build`. Preview with `npm run cf:preview`; deploy with `npm run cf:deploy` after `npx wrangler login`.
+1. The exact OpenNext and Wrangler versions are recorded in `apps/web/package.json` and the root lockfile. Production builds use `npm ci` in GitHub Actions and build the exact approved production branch commit.
+2. Production frontend releases use `.github/workflows/deploy-production.yml`. It verifies `/api/health`, `/api/version` against Render's `RENDER_GIT_COMMIT`, and disabled registration before building and deploying with the existing OpenNext/Wrangler approach. See the activation and failure procedure in [operations.md](operations.md). Do not run a local production deploy outside that reviewed process.
 3. In Cloudflare Workers set the Worker name to `pocketbuddy`. The checked-in `wrangler.jsonc` enables `nodejs_compat`, serves `.open-next/assets` from the Worker, and enables the `workers.dev` route. The intended production origin is `https://pocketbuddy.ramaastra.workers.dev`.
-4. The build-time variable `API_ORIGIN` must be the Render service origin. It is a public address, not a secret. Do not provide a `NEXT_PUBLIC_API_URL` value. Set `XDG_CONFIG_HOME=/tmp` in restricted CI/dev environments where Wrangler cannot write its normal user config directory.
+4. The build-time variable `API_ORIGIN` must be the Render service origin. It is a public address, not a secret. Do not provide a `NEXT_PUBLIC_API_URL` value. The workflow embeds the release commit in frontend metadata for the post-deploy smoke test. Set `XDG_CONFIG_HOME=/tmp` in restricted CI/dev environments where Wrangler cannot write its normal user config directory.
 5. Confirm the generated Worker URL is `https://pocketbuddy.ramaastra.workers.dev`, set Render `WEB_ORIGIN` to that exact origin, then redeploy Render. Verify the Worker URL stays on the same host through sign-in, logout, verification, and password reset.
 6. Disable preview deployments or ensure each preview has a separately configured API origin and is not connected to production data. Do not expose production credentials to preview builds.
 
@@ -80,6 +80,8 @@ Cloudflare Pages can host a static Next.js export at a free `*.pages.dev` addres
 The current frontend cannot use that static-export path without a routing refactor. `apps/web/app/[[...slug]]/page.tsx` is an optional dynamic catch-all with no `generateStaticParams`; the application uses runtime IDs in transaction, budget, recurring-schedule, and category detail URLs, and navigates with Next's App Router. Next static export does not support dynamic routes without `generateStaticParams`, and it does not support Next rewrites. Pages Functions do not change those Next build-time constraints. A generic static-host fallback may make direct HTML requests appear to work, but it cannot be relied on to return the route-specific Next App Router payloads needed for client navigation. That would risk breaking direct detail links and in-app navigation as account data changes. ([Next.js static export limitations](https://nextjs.org/docs/app/guides/static-exports#unsupported-features))
 
 OpenNext on Cloudflare Workers remains the selected runtime and the Pages alternative is not enabled. The existing Worker handles the unbounded Next routes and the `/api/*` rewrite on one origin. Cloudflare's current OpenNext guide lists App Router and SSR support, while recommending vinext for new applications; the checked-in and validated OpenNext setup is retained as the deployment fallback. ([Cloudflare OpenNext adapter](https://developers.cloudflare.com/workers/framework-guides/web-apps/opennext/))
+
+Production release sequencing, owner activation, smoke tests, manual recovery and backup limitations are documented in [operations.md](operations.md). Automated frontend deployment remains disabled until the repository owner deliberately sets `ENABLE_PRODUCTION_DEPLOYMENT=true` and configures the scoped Cloudflare token.
 
 ## Environment variable reference
 
@@ -113,7 +115,7 @@ Never put server variables in `NEXT_PUBLIC_*`, commit real values, or print secr
 
 - Web checks: `npm ci`; `npm --workspace apps/web test`; `npm --workspace apps/web run build`.
 - Cloudflare build: `cd apps/web && API_ORIGIN=https://<render-service>.onrender.com npm run cf:build`.
-- Cloudflare preview/deploy: `npm run cf:preview` / `npm run cf:deploy` from `apps/web`.
+- Cloudflare preview: `npm run cf:preview` from `apps/web`. Production deploys use the gated GitHub workflow in [operations.md](operations.md); do not run a separate production deploy from a workstation.
 - API: Docker image build is defined in `services/api/Dockerfile`; Render starts `/api` automatically.
 - Local dev remains `docker compose up --build` and uses Mailpit.
 
@@ -122,8 +124,8 @@ Never put server variables in `NEXT_PUBLIC_*`, commit real values, or print secr
 1. Create free accounts/projects in Neon, Render, Cloudflare, and Google Cloud. Do not add a paid plan, billing method, custom domain, or unrelated database. Choose a new empty Neon database and copy its pooled TLS URL.
 2. Activate Brevo transactional email, register/verify the sender, create its API key, and confirm free-tier allowance. Keep `PUBLIC_REGISTRATION_ENABLED=false` during the pilot. Enable it only after the owner validates real verification and password-reset email links using a controlled account. If delivery fails, leave registration disabled. Gmail OAuth can be used instead if its production requirements are met.
 3. In Cloudflare, use the `ramaastra` `workers.dev` subdomain. The configured Worker name is `pocketbuddy` and the intended origin is `https://pocketbuddy.ramaastra.workers.dev`. In Render, create a Blueprint from `render.yaml`; enter the Neon URL, set `WEB_ORIGIN` to that exact Worker origin, and add the Brevo API key, verified sender email, and unique synthetic demo credentials. Keep the optional Gemini key empty unless its privacy and terms have been reviewed. Deploy and verify the API health path.
-4. In the web project, run `API_ORIGIN=https://<actual-render-service>.onrender.com npm run cf:build`, then `npm run cf:deploy` after `npx wrangler login`. Do not set `NEXT_PUBLIC_API_URL`. Open `https://pocketbuddy.ramaastra.workers.dev` and confirm its origin matches Render `WEB_ORIGIN`.
-5. Run the smoke tests below using controlled accounts and synthetic data. Verify mail links use the Worker origin, cookies are secure, account isolation holds, and the shared demo stays read-only. Check usage limits and set provider usage alerts where available.
+4. Do not set `NEXT_PUBLIC_API_URL`. For the current production URL, review the gated release and owner activation procedure in [operations.md](operations.md). The workflow builds the Worker from the approved release SHA and verifies its same-origin API proxy after deployment.
+5. Before public registration, the owner must perform the controlled live-email checks below using a mailbox they control and synthetic data. Verify mail links use the Worker origin, cookies are secure, account isolation holds, and the shared demo stays read-only. Check usage limits and provider alerts where available. Local Mailpit checks do not validate Brevo delivery.
 6. Announce availability only as a limited pilot with cold starts and no SLA. Do not invite real financial data into the shared demo or enable free-tier Gemini receipt uploads for real receipts. Export and verify a recovery copy before relying on user data.
 
 ## Migration and rollback

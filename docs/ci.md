@@ -1,6 +1,6 @@
 # Local tests and CI
 
-Pocket Buddy's GitHub Actions workflow validates pull requests and pushes that touch application, test, dependency, documentation, or workflow files. It runs the frontend quality checks, Go tests against disposable local PostgreSQL and Mailpit containers, and a browser account-lifecycle test. It does not deploy to Render or Cloudflare.
+Pocket Buddy's GitHub Actions workflow validates every pull request and pushes to `master` or `feat/production-deployment-readiness`. It does not use path filters, so required checks cannot be skipped by changing a file outside an allowlist. Feature branch pushes are checked through the pull request workflow, avoiding a duplicate feature-push run. A separate, explicitly gated workflow can deploy only the production frontend after the owner activates it; it never runs on pull requests.
 
 The workflow pins GitHub Actions by commit SHA, installs frontend dependencies with `npm ci`, resolves Go modules from the checked-in `go.mod` and `go.sum`, caches dependencies, limits job runtime, and cancels older runs for the same branch or pull request. CI checks the latest Go 1.26 patch on each run; `go.mod` sets Go 1.26.12 as the minimum. `npm audit` and `govulncheck` check known dependency advisories. Gitleaks scans the full Git history. The test database and Mailpit use a unique Compose project for each workflow run; an unconditional cleanup removes the containers and database volume.
 
@@ -49,6 +49,10 @@ The Go integration suite applies migrations to the disposable test database and 
 
 CI also runs `scripts/test-api-image.sh`. It builds the production API Dockerfile, creates a uniquely named database inside the existing disposable PostgreSQL service, starts the image against that database, then checks `/api/health` and `/api/live`. The script removes the temporary container, image, and database on exit. No production endpoint, credentials, or external service are used.
 
+CI runs mocked tests for `scripts/production-smoke.py`, validates workflow syntax with actionlint, and exercises encrypted PostgreSQL backup/restore with synthetic local records and an ephemeral GPG key. No production credentials, external endpoint, real mail provider, or retained artifact is used. The local backup test creates its own temporary API image/container and removes both disposable databases, the image, container, keyring, and encrypted dump.
+
+The Node `DEP0190` warning comes from upstream deployment tooling: OpenNext's `run-wrangler.js` invokes a package-manager child process with `shell: true` and escapes the generated arguments; Wrangler's bundled CLI also contains shell-based subprocess calls. Pocket Buddy application code does not spawn subprocesses. The build/deploy arguments come from repository-controlled configuration and workflow inputs, not request data, so this warning does not currently identify an application request-injection path. It remains an upstream toolchain warning; this change does not suppress it or upgrade unrelated tooling to hide it.
+
 ## Browser account-lifecycle test
 
 The browser script needs local Google Chrome/Chromium plus the local API, frontend, PostgreSQL, and Mailpit started under the same unique `COMPOSE_PROJECT_NAME` above. Keep this separate from any normal development stack.
@@ -83,14 +87,6 @@ The browser test does not exercise production email delivery. Production sender 
 
 ## Required GitHub checks and branch protection
 
-The repository is public and owned by a personal GitHub account. GitHub documents protected branches and rulesets as available for public repositories on GitHub Free, so the settings below do not require a paid plan ([protected branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches), [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)). The deployment-readiness branch was unprotected when this workflow was added.
+The repository is public and owned by a personal GitHub account. GitHub documents protected branches and rulesets as available for public repositories on GitHub Free, so the settings do not require a paid plan ([protected branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches), [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)). The owner has already configured the active `Protected release branches` ruleset for `master` and `feat/production-deployment-readiness`, requiring pull requests and the `Quality gates` and `Secret scan` checks, keeping branches up to date, and blocking force pushes/deletion. Keep those settings unchanged.
 
-After the first successful CI run, the repository owner should protect `master`:
-
-1. Open **Settings → Rules → Rulesets → New branch ruleset** (or **Settings → Branches → Add branch protection rule**).
-2. Name it `Protect master`, target the branch name `master`, and set enforcement to **Active**.
-3. Require a pull request before merging. For a single-owner repository, zero required approving reviews avoids making merges impossible; add an approval requirement if another reviewer is available.
-4. Require these status checks: **CI / Quality gates** and **CI / Secret scan**. They appear after the workflow has run on GitHub.
-5. Keep force pushes and branch deletion blocked. No deployment or paid feature is required.
-
-Do not add CI deploy credentials or production secrets to this workflow. CI builds use a placeholder API origin and local synthetic data only.
+Do not add CI deploy credentials or production secrets to the quality workflow. CI builds use a placeholder API origin and local synthetic data only. For deployment secrets, the owner-controlled release workflow and activation steps are in [operations.md](operations.md).

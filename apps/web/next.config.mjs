@@ -13,6 +13,7 @@ const contentSecurityPolicy = [
   "frame-ancestors 'none'",
 ].join('; ');
 const nextConfig = {
+  poweredByHeader: false,
   distDir: process.env.NODE_ENV === 'development' ? '.next-dev' : '.next',
   async rewrites() {
     const apiOrigin = process.env.API_ORIGIN || 'http://localhost:8080';

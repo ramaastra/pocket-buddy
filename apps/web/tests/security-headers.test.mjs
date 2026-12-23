@@ -4,6 +4,7 @@ import config from '../next.config.mjs';
 import { frontendResponseHeaders } from '../app/security-headers.ts';
 
 test('frontend security headers preserve app requirements and static asset caching', async () => {
+  assert.equal(config.poweredByHeader, false);
   const rules = await config.headers();
   const headers = Object.fromEntries(rules[0].headers.map(({ key, value }) => [key.toLowerCase(), value]));
   assert.match(headers['content-security-policy'], /script-src 'self' 'unsafe-inline'/);

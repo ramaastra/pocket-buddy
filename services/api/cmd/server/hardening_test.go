@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -132,5 +133,30 @@ func TestForwardingHeadersCannotBypassIPRateLimit(t *testing.T) {
 		if index == 1 && response.Code != http.StatusTooManyRequests {
 			t.Fatalf("forwarded IP bypassed rate limit: %d", response.Code)
 		}
+	}
+}
+
+func TestVersionEndpointExposesOnlyRenderRevision(t *testing.T) {
+	t.Setenv("RENDER_GIT_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+	r := gin.New()
+	r.GET("/api/version", versionHandler())
+	response := httptest.NewRecorder()
+	r.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/version", nil))
+	var payload map[string]string
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &payload) != nil || payload["revision"] != "0123456789abcdef0123456789abcdef01234567" || len(payload) != 1 {
+		t.Fatalf("unexpected version response: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestRequestsReceiveServerGeneratedCorrelationID(t *testing.T) {
+	r := gin.New()
+	r.Use(requestCorrelation())
+	r.GET("/private/:id", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/private/synthetic-id", nil)
+	request.Header.Set("X-Request-ID", "attacker-controlled")
+	r.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent || response.Header().Get("X-Request-ID") == "" || response.Header().Get("X-Request-ID") == "attacker-controlled" {
+		t.Fatalf("request correlation ID was not replaced: %d %q", response.Code, response.Header().Get("X-Request-ID"))
 	}
 }

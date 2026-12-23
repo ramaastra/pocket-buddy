@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/golang-migrate/migrate/v4"
 	postgresmigrate "github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
+	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -65,13 +67,13 @@ func main() {
 	dsn := env("DATABASE_URL", "postgres://pocket_buddy:local_dev_only@localhost:5432/pocket_buddy?sslmode=disable")
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		log.Fatalf("connect to PostgreSQL: %v", err)
+		log.Fatal("database connection failed")
 	}
 	if err := runMigrations(dsn); err != nil {
-		log.Fatal(err)
+		log.Fatal("database migration failed")
 	}
 	if err := seedDemoAccount(db, os.Getenv("DEMO_ACCOUNT_EMAIL"), os.Getenv("DEMO_ACCOUNT_PASSWORD")); err != nil {
-		log.Fatal("provision demo account: ", err)
+		log.Fatal("demo account provisioning failed")
 	}
 
 	startTransactionPurge(db)
@@ -80,9 +82,10 @@ func main() {
 	// Request URLs can contain financial search terms; avoid access logs.
 	r := gin.New()
 	r.Use(gin.CustomRecovery(func(c *gin.Context, _ interface{}) {
-		log.Print("request failed unexpectedly")
+		slog.Error("request failed unexpectedly", "request_id", c.GetString("request_id"), "route", c.FullPath())
 		c.AbortWithStatus(http.StatusInternalServerError)
 	}))
+	r.Use(requestCorrelation())
 	if err := r.SetTrustedProxies(nil); err != nil {
 		log.Fatalf("disable proxy header trust until trusted proxies are configured: %v", err)
 	}
@@ -95,6 +98,7 @@ func main() {
 	r.Use(cors.New(corsConfig))
 	r.GET("/api/live", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "pocket-buddy-api"}) })
 	r.GET("/api/health", databaseReadiness(db))
+	r.GET("/api/version", versionHandler())
 
 	webOrigin := env("WEB_ORIGIN", "http://localhost:3000")
 	secureCookies := env("COOKIE_SECURE", fmt.Sprintf("%t", strings.HasPrefix(webOrigin, "https://"))) == "true"
@@ -102,6 +106,28 @@ func main() {
 	registerProfileRoutes(r, db, webOrigin)
 	if err := r.Run(":" + env("PORT", "8080")); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func requestCorrelation() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		requestID := uuid.NewString()
+		c.Set("request_id", requestID)
+		c.Header("X-Request-ID", requestID)
+		c.Next()
+		if c.Writer.Status() >= http.StatusInternalServerError {
+			slog.Error("http request failed", "request_id", requestID, "method", c.Request.Method, "route", c.FullPath(), "status", c.Writer.Status())
+		}
+	}
+}
+
+func versionHandler() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		revision := os.Getenv("RENDER_GIT_COMMIT")
+		if revision == "" {
+			revision = "unknown"
+		}
+		c.JSON(http.StatusOK, gin.H{"revision": revision})
 	}
 }
 
@@ -250,7 +276,7 @@ func refuseUnversionedApplicationSchema(db *sql.DB) error {
 func startTransactionPurge(db *gorm.DB) {
 	run := func() {
 		if err := purgeExpiredTransactions(db, time.Now().UTC()); err != nil {
-			log.Printf("transaction retention cleanup failed: %v", err)
+			slog.Error("background operation failed", "operation", "transaction_retention_cleanup")
 		}
 	}
 	run()
