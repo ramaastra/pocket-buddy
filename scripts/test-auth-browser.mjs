@@ -167,7 +167,7 @@ async function startChrome() {
     } catch {
       return null;
     }
-  });
+  }, 45000);
   const targetResponse = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' });
   if (!targetResponse.ok) throw new Error('could not create a Chrome tab');
   const target = await targetResponse.json();
