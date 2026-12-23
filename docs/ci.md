@@ -2,7 +2,9 @@
 
 Pocket Buddy's GitHub Actions workflow validates pull requests and pushes that touch application, test, dependency, documentation, or workflow files. It runs the frontend quality checks, Go tests against disposable local PostgreSQL and Mailpit containers, and a browser account-lifecycle test. It does not deploy to Render or Cloudflare.
 
-The workflow pins GitHub Actions by commit SHA, installs frontend dependencies with `npm ci`, uses the checked-in npm and Go lock data, caches dependencies, limits job runtime, and cancels older runs for the same branch or pull request. `npm audit` and `govulncheck` check known dependency advisories. Gitleaks scans the full Git history. The test database and Mailpit use a unique Compose project for each workflow run; an unconditional cleanup removes the containers and database volume.
+The workflow pins GitHub Actions by commit SHA, installs frontend dependencies with `npm ci`, resolves Go modules from the checked-in `go.mod` and `go.sum`, caches dependencies, limits job runtime, and cancels older runs for the same branch or pull request. CI checks the latest Go 1.26 patch on each run; `go.mod` sets Go 1.26.12 as the minimum. `npm audit` and `govulncheck` check known dependency advisories. Gitleaks scans the full Git history. The test database and Mailpit use a unique Compose project for each workflow run; an unconditional cleanup removes the containers and database volume.
+
+Weekly Dependabot updates cover Go modules, the API Dockerfile, and the root Docker Compose images. The API Dockerfile pins its Go builder to `golang:1.26.12-alpine`; its runtime stage uses `alpine:3.22`, whose patch version follows the upstream tag.
 
 ## Frontend checks
 
