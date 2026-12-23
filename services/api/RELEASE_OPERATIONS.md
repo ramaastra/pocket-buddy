@@ -1,44 +1,53 @@
 # API production release notes
 
-The API and Cloudflare Worker are released from the same protected production
-branch commit. A production pull request merge authorizes a release; feature
-branch pushes and pull request checks do not deploy either component.
+The API and Cloudflare Worker are released from approved protected production
+branch commits. GitHub Actions triggers the API deploy hook only after the
+required CI checks pass. Render auto-deploy is **Off** so it cannot wait on the
+frontend workflow's check for the same commit.
 
 ## First automated release
 
 The owner-approved configuration is:
 
-- Render Auto-Deploy: **After CI Checks Pass** for
-  `feat/production-deployment-readiness`.
+- Render Auto-Deploy: **Off** for
+  `feat/production-deployment-readiness`. This prevents a deployment workflow
+  check from blocking the API deploy it awaits.
 - Render Blueprint Auto Sync: **disabled**. Keep it disabled while the
   checked-in `render.yaml` sets `autoDeployTrigger: off`; a Blueprint sync can
   apply that value to the dashboard service.
 - GitHub Actions variable: `ENABLE_PRODUCTION_DEPLOYMENT=true`.
+- GitHub Actions variable: `ENABLE_RENDER_DEPLOY_HOOK=true` only after Render
+  Auto-Deploy is Off and the service-specific hook secret is configured.
+- GitHub Actions secret: `RENDER_DEPLOY_HOOK_URL`, generated for
+  `pocket-buddy-api` only.
 - GitHub Actions secrets: `CLOUDFLARE_API_TOKEN` and
   `CLOUDFLARE_ACCOUNT_ID`. The token is scoped to the existing `pocketbuddy`
   Worker with Individual Workers Editor access.
 - Render environment: `PUBLIC_REGISTRATION_ENABLED=false`.
 
-After an approved PR merges, Render waits for the configured CI checks and
-deploys the API. The GitHub frontend release workflow checks the direct API's
-readiness and exact `/api/version` revision, builds the Worker from the merge
-commit, repeats the API check immediately before deployment, deploys the
-Worker, then runs the read-only production smoke checks. No account, email, or
-financial mutation is part of that smoke test.
+After a protected production push, the GitHub workflow waits for `Quality
+gates` and `Secret scan`, then derives the expected API SHA from the latest
+commit that changed this `services/api` root. If the API is already on that
+SHA, no API deploy is triggered. Otherwise one deploy-hook request names the
+exact API SHA. The workflow waits up to 15 minutes for that revision and
+database readiness, builds the Worker from the frontend release SHA, rechecks
+both production branch tip and API revision immediately before deployment,
+deploys the Worker, then runs read-only production smoke checks. No account,
+email, or financial mutation is part of the smoke test.
 
 The service's `rootDir` is `services/api`; Render's default root-directory
-filter triggers a build for a changed file beneath that directory. The checked
-in Blueprint has no explicit `buildFilter`. If dashboard-only build filters
-have been set, they must include this file or another path in the API root for
-the first release commit to trigger Render. Confirm those service settings
-before merging the activation PR.
+filter skips frontend-only commits. The confirmed Included Paths and Ignored
+Paths are empty. The checked-in Blueprint has no explicit `buildFilter`. The
+workflow resolves the last commit affecting that root and triggers an exact
+deploy-hook ref only if the running API reports a different revision.
 
 ## Failure handling
 
-- If Render fails, readiness fails, or the API revision differs from the merge
-  SHA, the Worker workflow stops before Cloudflare deployment. Inspect Render
-  Events and safe application logs. Do not deploy a frontend against a
-  mismatched API.
+- If Render fails, readiness fails, or the API revision differs from the
+  expected last `services/api` commit, the Worker workflow stops before
+  Cloudflare deployment. Inspect Render Events and safe application logs. A
+  frontend-only release compares the API with that last service commit, not
+  the frontend merge SHA. Do not deploy a frontend against a mismatched API.
 - If Cloudflare build or upload fails, the new API may already be active. Keep
   API changes compatible with the previous Worker. Use the same GitHub Actions
   run's **Re-run failed jobs** only after reviewing the failure; the workflow
@@ -48,8 +57,8 @@ before merging the activation PR.
   database migration compatibility before rolling application code back. Do
   not automatically reverse a production migration.
 
-GitHub's manual workflow dispatch is unavailable until this workflow exists on
-the repository's default branch (`master`). A future protected PR may add the
-same workflow there if an owner-reviewed manual recovery path is needed; until
-then, release runs come from approved pushes to the protected production
-branch. Never use an arbitrary feature branch as a release source.
+The production workflow is push-triggered; it does not use `workflow_run` or
+`workflow_dispatch`, so it has no default-branch bootstrap dependency. For
+recovery after an ambiguous hook failure, inspect Render Events before
+re-running failed jobs because a request might have reached Render before the
+runner timed out. The workflow always rejects stale production SHAs.

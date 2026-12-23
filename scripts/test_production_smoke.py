@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 REVISION = "a" * 40
+API_REVISION = "c" * 40
 SCRIPT = Path(__file__).with_name("production-smoke.py")
 
 
@@ -33,7 +34,24 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/health":
             self._respond(200, b'{"status":"ok"}')
         elif self.path == "/api/version":
-            revision = "b" * 40 if owner.mode == "api-mismatch" and owner.kind == "api" else REVISION
+            if owner.mode == "slow-api" and owner.kind == "api":
+                owner.version_hits += 1
+                if owner.version_hits <= 2:
+                    self._respond(404, b'{"error":"not found"}')
+                    return
+                revision = API_REVISION
+            elif owner.mode == "api-timeout" and owner.kind == "api":
+                owner.version_hits += 1
+                self._respond(404, b'{"error":"not found"}')
+                return
+            elif owner.mode == "api-wake" and owner.kind == "api":
+                owner.version_hits += 1
+                if owner.version_hits <= 2:
+                    self._respond(503, b'{"error":"starting"}')
+                    return
+                revision = API_REVISION
+            else:
+                revision = "b" * 40 if owner.mode == "api-mismatch" and owner.kind == "api" else API_REVISION
             if owner.mode == "proxy-mismatch" and owner.kind == "web" and self.path.startswith("/api/"):
                 revision = "b" * 40
             self._respond(200, json.dumps({"revision": revision}).encode())
@@ -67,6 +85,7 @@ class SmokeServer(ThreadingHTTPServer):
         self.paths: list[tuple[str, str]] = []
         self.proxy_hits = 0
         self.registration_posts = 0
+        self.version_hits = 0
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
 
@@ -90,10 +109,15 @@ class ProductionSmokeTests(unittest.TestCase):
         self.web.close()
 
     def run_smoke(self, api_origin: str | None = None, web_origin: str | None = None, stage: str = "full"):
+        return self.run_smoke_revisions(api_origin, web_origin, stage, REVISION, API_REVISION)
+
+    def run_smoke_revisions(self, api_origin=None, web_origin=None, stage="full", release_revision=REVISION, api_revision=API_REVISION, attempts=1, timeout_seconds=None, interval_seconds=0):
+        timeout_args = [] if timeout_seconds is None else ["--timeout-seconds", str(timeout_seconds)]
         return subprocess.run(
             [sys.executable, str(SCRIPT), "--api-origin", api_origin or self.api.origin,
-             "--web-origin", web_origin or self.web.origin, "--expected-revision", REVISION,
-             "--stage", stage, "--attempts", "1", "--interval-seconds", "0"],
+             "--web-origin", web_origin or self.web.origin, "--expected-revision", release_revision,
+             "--expected-api-revision", api_revision,
+             "--stage", stage, "--attempts", str(attempts), "--interval-seconds", str(interval_seconds), *timeout_args],
             text=True, capture_output=True, check=False,
         )
 
@@ -103,14 +127,71 @@ class ProductionSmokeTests(unittest.TestCase):
         self.assertEqual(self.api.registration_posts, 1)
         self.assertEqual(self.web.registration_posts, 1)
         self.assertTrue(any(path == "/api/version" for _, path in self.web.paths))
+        self.assertEqual(self.api.paths[0], ("GET", "/api/version"))
+        self.assertEqual(self.api.paths[1], ("GET", "/api/health"))
+
+    def test_frontend_revision_can_advance_without_an_api_deploy(self):
+        result = self.run_smoke_revisions(release_revision=REVISION, api_revision=API_REVISION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_slow_backend_revision_becomes_ready_with_bounded_retries(self):
+        delayed = SmokeServer("api", "slow-api")
+        try:
+            result = self.run_smoke_revisions(api_origin=delayed.origin, stage="backend", api_revision=API_REVISION, attempts=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(delayed.version_hits, 3)
+        finally:
+            delayed.close()
+
+    def test_revision_stage_distinguishes_stale_or_missing_api_from_network_failure(self):
+        old = SmokeServer("api", "api-mismatch")
+        try:
+            result = self.run_smoke_revisions(api_origin=old.origin, stage="revision", api_revision=API_REVISION)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(old.paths, [("GET", "/api/version")])
+        finally:
+            old.close()
+        missing = SmokeServer("api", "api-timeout")
+        try:
+            result = self.run_smoke_revisions(api_origin=missing.origin, stage="revision", api_revision=API_REVISION)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(missing.paths, [("GET", "/api/version")])
+        finally:
+            missing.close()
+
+    def test_revision_probe_retries_temporary_cold_start_errors(self):
+        waking = SmokeServer("api", "api-wake")
+        try:
+            result = self.run_smoke_revisions(
+                api_origin=waking.origin, stage="revision", api_revision=API_REVISION,
+                attempts=3, interval_seconds=0,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(waking.version_hits, 3)
+        finally:
+            waking.close()
+
+    def test_backend_wait_stops_at_its_deadline_when_revision_never_appears(self):
+        unavailable = SmokeServer("api", "api-timeout")
+        try:
+            result = self.run_smoke_revisions(
+                api_origin=unavailable.origin, stage="backend", attempts=60,
+                timeout_seconds=1, interval_seconds=0.05,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertGreater(unavailable.version_hits, 1)
+            self.assertEqual(unavailable.registration_posts, 0)
+        finally:
+            unavailable.close()
 
     def test_wrong_backend_revision_blocks_frontend_checks(self):
         mismatched = SmokeServer("api", "api-mismatch")
         try:
-            result = self.run_smoke(api_origin=mismatched.origin)
+            result = self.run_smoke_revisions(api_origin=mismatched.origin, api_revision=API_REVISION)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(self.web.paths, [])
             self.assertEqual(mismatched.registration_posts, 0)
+            self.assertEqual(mismatched.paths, [("GET", "/api/version")])
         finally:
             mismatched.close()
 
