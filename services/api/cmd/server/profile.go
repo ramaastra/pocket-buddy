@@ -12,6 +12,7 @@ import (
 func registerProfileRoutes(r *gin.Engine, db *gorm.DB, origin string) {
 	g := r.Group("/api")
 	g.Use(loadSession(db))
+	g.Use(demoLifecycle(db))
 	g.PUT("/profile", requireOrigin(origin), requireCSRF(), func(c *gin.Context) {
 		var input struct {
 			Name string `json:"name"`

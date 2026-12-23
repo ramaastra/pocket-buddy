@@ -29,7 +29,7 @@ services:
         sync: false
       - key: BREVO_SENDER_NAME
         value: Pocket Buddy
-      - key: DEMO_ACCOUNT_EMAIL
-        sync: false
-      - key: DEMO_ACCOUNT_PASSWORD
+      - key: DEMO_ENABLED
+        value: "false"
+      - key: LEGACY_SHARED_DEMO_USER_ID
         sync: false

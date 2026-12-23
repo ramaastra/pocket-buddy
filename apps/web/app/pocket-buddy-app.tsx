@@ -2,10 +2,9 @@
 
 import Link from 'next/link';
 import { ApiError, apiRequest, apiUpload } from './api';
-import { withBudgetSpending } from './budget-spending';
 import { avatarInitial, type Session } from './session';
 import { getUILanguage, translateUI, useLocalizedDocument, type Language } from './i18n';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { Pagination as MantinePagination, Paper, UnstyledButton, Modal, Popover, Select } from '@mantine/core';
 import paginationStyles from './pagination.module.css';
 import { DatePicker as MantineDatePicker, MonthPicker } from '@mantine/dates';
@@ -19,8 +18,6 @@ import {
   BriefcaseBusiness, Gift, Music, PawPrint, Plane, BookOpen, Shirt,
 } from 'lucide-react';
 
-const demoAccountEmail = process.env.NEXT_PUBLIC_DEMO_ACCOUNT_EMAIL ?? '';
-const demoAccountPassword = process.env.NEXT_PUBLIC_DEMO_ACCOUNT_PASSWORD ?? '';
 
 
 type ApiTransaction = { categoryId: string | null; id: string; description: string; kind: Kind; amount: number; date: string; merchant: string; note: string; deletedAt?: string };
@@ -62,65 +59,7 @@ type Category = { id: string; name: string; kind: Kind; color: string; icon?: st
 type DeletedTransaction = Transaction & { deletedAt: string };
 type DemoState = { transactions: Transaction[]; budgets: Budget[]; schedules: Schedule[]; occurrences?: Schedule[]; categories: Category[]; deleted: DeletedTransaction[]; openingBalance: number; currency: string; language: 'en' | 'id'; transactionEntryDefault?: 'scan' | 'manual'; paginationSamplesAdded?: boolean; recurringSamplesAdded?: boolean };
 
-const STORE_KEY = 'pocket-buddy-demo-v1';
 let balanceHighlightHasPlayed = false;
-const sampleTransactions: Transaction[] = Array.from({ length: 55 }, (_, index) => {
-  const examples = [
-    { name: 'Coffee break', category: 'Food & drink', amount: 32000 },
-    { name: 'Grocery shop', category: 'Groceries', amount: 145000 },
-    { name: 'Ride home', category: 'Transport', amount: 26000 },
-    { name: 'Movie ticket', category: 'Fun', amount: 75000 },
-    { name: 'Household supplies', category: 'Home', amount: 89000 },
-  ];
-  return { id: `pagination-sample-${index + 1}`, ...examples[index % examples.length], kind: 'expense', date: `2026-${index < 28 ? '10' : '09'}-${String(28 - index % 28).padStart(2, '0')}` };
-});
-const sampleDeleted: DeletedTransaction[] = Array.from({ length: 30 }, (_, index) => ({
-  ...sampleTransactions[index], id: `pagination-deleted-${index + 1}`, deletedAt: '2026-11-14',
-}));
-const sampleSchedules: Schedule[] = [
-  { id: 'recurring-sample-internet', name: 'Internet subscription', category: '', kind: 'expense', amount: 325_000, cadence: 'Monthly', nextDate: '2026-11-16', pending: true },
-  { id: 'recurring-sample-groceries', name: 'Weekly groceries', category: '', kind: 'expense', amount: 200_000, cadence: 'Weekly', nextDate: '2026-11-17', pending: true },
-  { id: 'recurring-sample-freelance', name: 'Freelance retainer', category: '', kind: 'income', amount: 1_500_000, cadence: 'Monthly', nextDate: '2026-11-18', pending: true },
-];
-const seed: DemoState = {
-  paginationSamplesAdded: true,
-  recurringSamplesAdded: true,
-  openingBalance: 5_000_000,
-  currency: 'IDR',
-  language: 'en',
-  transactions: [
-    { id: 't1', name: 'Monthly salary', category: 'Salary', kind: 'income', amount: 8_500_000, date: '2026-11-14', note: 'November salary' },
-    { id: 't2', name: 'Coffee with Rani', category: 'Food & drink', kind: 'expense', amount: 28_000, date: '2026-11-14', merchant: 'Kopi Kenangan' },
-    { id: 't3', name: 'Ride to the office', category: 'Transport', kind: 'expense', amount: 24_500, date: '2026-11-13', merchant: 'Grab' },
-    { id: 't4', name: 'Weekly groceries', category: 'Groceries', kind: 'expense', amount: 186_200, date: '2026-11-13', merchant: 'Super Indo' },
-    { id: 't5', name: 'Internet bill', category: 'Home', kind: 'expense', amount: 325_000, date: '2026-11-11' },
-    { id: 't6', name: 'Freelance project', category: 'Side income', kind: 'income', amount: 1_250_000, date: '2026-11-09' },
-    { id: 't7', name: 'Movie night', category: 'Fun', kind: 'expense', amount: 115_000, date: '2026-11-08' },
-    { id: 't8', name: 'Lunch', category: 'Food & drink', kind: 'expense', amount: 46_000, date: '2026-11-07' },
-    ...sampleTransactions,
-  ],
-  budgets: [
-    { id: 'b1', category: 'Food & drink', limit: 2_000_000, period: 'Monthly', spent: 1_240_000 },
-    { id: 'b2', category: 'Home', limit: 2_500_000, period: 'Monthly', spent: 1_100_000 },
-    { id: 'b3', category: 'Transport', limit: 500_000, period: 'Weekly', spent: 385_000 },
-  ],
-  schedules: [
-    { id: 'r1', name: 'Rent', category: 'Home', kind: 'expense', amount: 3_000_000, cadence: 'Monthly', nextDate: '2026-12-01', pending: true },
-    { id: 'r2', name: 'Phone plan', category: 'Bills', kind: 'expense', amount: 125_000, cadence: 'Monthly', nextDate: '2026-12-04' },
-    { id: 'r3', name: 'Payday', category: 'Salary', kind: 'income', amount: 8_500_000, cadence: 'Monthly', nextDate: '2026-12-14' },
-    ...sampleSchedules,
-  ],
-  categories: [
-    { id: 'c1', name: 'Food & drink', icon: 'food', kind: 'expense', color: 'coral' },
-    { id: 'c2', name: 'Groceries', icon: 'shopping', kind: 'expense', color: 'lime', parent: 'Food & drink' },
-    { id: 'c3', name: 'Home', icon: 'home', kind: 'expense', color: 'violet' },
-    { id: 'c4', name: 'Transport', icon: 'transport', kind: 'expense', color: 'aqua' },
-    { id: 'c5', name: 'Fun', icon: 'music', kind: 'expense', color: 'pink' },
-    { id: 'c6', name: 'Salary', icon: 'money', kind: 'income', color: 'lime' },
-    { id: 'c7', name: 'Side income', icon: 'work', kind: 'income', color: 'aqua' },
-  ],
-  deleted: sampleDeleted,
-};
 
 const nav = [
   { href: '/', label: 'Overview', icon: LayoutDashboard },
@@ -381,6 +320,7 @@ function AccountLoading() {
 export default function PocketBuddyApp() {
   const pathname = usePathname() || '/';
   const router = useRouter();
+  const searchParams = useSearchParams();
   const [routePending, setRoutePending] = useState(false);
   const routePendingTimer = useRef<number | null>(null);
   const beginRouteNavigation = useCallback(() => {
@@ -475,30 +415,38 @@ export default function PocketBuddyApp() {
   }, [beginRouteNavigation, navigate, router]);
   const discardDialog = <DeleteDialog opened={Boolean(discardAction)} onClose={() => setDiscardAction(null)} onConfirm={() => { const action = discardAction; setDiscardAction(null); unsavedEditors.clear(); setScanFile(''); setDrafts([]); action?.(); }} title="Discard your changes?" detail="Your unsaved changes will be lost." action="Discard changes" cancelLabel="Keep editing"/>;
   useEffect(() => { window.dispatchEvent(new Event(unsavedChangeEvent)); }, [pathname]);
-  const [storedData, setData] = useState<DemoState>(seed);
+  const [storedData, setData] = useState<DemoState>(emptyAccount);
   const [ready, setReady] = useState(false);
   const [notice, setNotice] = useState('');
   const [session, setSession] = useState<Session | null>(null);
   const sessionRef = useRef<Session | null>(null);
   sessionRef.current = session;
-  const demoSnapshot = useRef<DemoState | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
   const [accountLoading, setAccountLoading] = useState(false);
-  const [dataMode, setDataMode] = useState<'demo' | 'account' | null>(null);
-  const data = useMemo(() => dataMode === 'demo' ? { ...storedData, budgets: withBudgetSpending(storedData.budgets, storedData.transactions, storedData.categories, new Date()) } : storedData, [storedData, dataMode]);
+  const [dataMode, setDataMode] = useState<'account' | null>(null);
+  const data = storedData;
   const language: Language = data.language === 'id' ? 'id' : 'en';
   useLocalizedDocument(language);
   const [accountError, setAccountError] = useState('');
   const [sessionError, setSessionError] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  useEffect(() => {
+    const expired = () => { setSession(null); setData(emptyAccount); setDataMode(null); replaceRoute('/sign-in?demoExpired=1'); };
+    window.addEventListener('pocket-buddy-demo-expired', expired);
+    return () => window.removeEventListener('pocket-buddy-demo-expired', expired);
+  }, [replaceRoute]);
   const restoreSession = useCallback(async () => {
     setSessionError('');
     try { setSession(await apiRequest<Session>('/auth/me')); }
     catch (error) {
-      if (error instanceof ApiError && error.status === 401) setSession(null);
+      if (error instanceof ApiError && error.status === 401) {
+        setSession(null);
+        if (error.code === 'demo_expired') replaceRoute('/sign-in?demoExpired=1');
+      }
       else { setSessionError('Could not check your sign-in status. Check your connection and retry.'); return; }
     }
     setSessionReady(true);
-  }, []);
+  }, [replaceRoute]);
   useEffect(() => { void restoreSession(); }, [restoreSession]);
   async function loadAccount(current: Session) {
     const all = async (path: string) => {
@@ -525,14 +473,15 @@ export default function PocketBuddyApp() {
     if (!sessionReady) return;
     let cancelled = false;
     if (!session) {
-      try { const saved = localStorage.getItem(STORE_KEY); const demo = saved ? { ...seed, ...JSON.parse(saved) } : seed; demoSnapshot.current = demo; setData(demo); } catch { demoSnapshot.current = seed; setData(seed); }
-      setDataMode('demo'); setAccountError(''); setAccountLoading(false); return;
+      setData(emptyAccount); setDataMode(null); setAccountError(''); setAccountLoading(false);
+      if (!['/sign-in', '/sign-up', '/verify-email', '/forgot-password', '/reset-password'].includes(pathname)) replaceRoute('/sign-in');
+      return;
     }
     setDataMode(null); setData(emptyAccount); setAccountLoading(true); setAccountError('');
-    loadAccount(session).then((account) => { if (!cancelled) { setData(account); setDataMode('account'); } }).catch((error) => { if (!cancelled) setAccountError(error instanceof Error && error.message.includes('currency') ? error.message : 'Could not load your account data. Reload to try again.'); }).finally(() => { if (!cancelled) setAccountLoading(false); });
+    loadAccount(session).then((account) => { if (!cancelled) { setData(account); setDataMode('account'); } }).catch((error) => { if (!cancelled && error instanceof ApiError && error.code === 'demo_expired') { setSession(null); replaceRoute('/sign-in?demoExpired=1'); } else if (!cancelled) setAccountError(error instanceof Error && error.message.includes('currency') ? error.message : 'Could not load your account data. Reload to try again.'); }).finally(() => { if (!cancelled) setAccountLoading(false); });
     return () => { cancelled = true; };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- Reload account data only when readiness or session identity changes; profile-name updates do not need another load.
-  }, [sessionReady, session?.user.id]);
+  }, [sessionReady, session?.user.id, pathname, replaceRoute]);
   const { params: listParams, update: updateList } = useListQuery();
   const search = listParams.get('q') || '';
   const setSearch = (value: string) => updateList({ q: value }, true);
@@ -577,7 +526,6 @@ export default function PocketBuddyApp() {
   }
 
   useEffect(() => { setReady(sessionReady && !accountLoading && !accountError); }, [sessionReady, accountLoading, accountError]);
-  useEffect(() => { if (ready && sessionReady && !session && dataMode === 'demo' && storedData !== demoSnapshot.current) { localStorage.setItem(STORE_KEY, JSON.stringify(storedData)); demoSnapshot.current = storedData; } }, [storedData, ready, sessionReady, session, dataMode]);
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(''), 2800); return () => window.clearTimeout(timer); }, [notice]);
   useEffect(() => { if (pathname === '/transactions/scan') replaceRoute('/transactions/new'); }, [pathname, replaceRoute]);
 
@@ -589,6 +537,7 @@ export default function PocketBuddyApp() {
   const cash = data.openingBalance + throughMonthTransactions.reduce((sum, t) => sum + (t.kind === 'income' ? t.amount : -t.amount), 0);
   const parts = pathname.split('/').filter(Boolean);
   const authPage = ['/sign-in', '/sign-up', '/verify-email', '/forgot-password', '/reset-password'].includes(pathname);
+  useEffect(() => { if (sessionReady && session && authPage) replaceRoute('/'); }, [sessionReady, session?.user.id, authPage, replaceRoute]);
   const skipOccurrence = (id: string) => { if (session) { void apiRequest(`/recurring/occurrences/${id}/skip`, {}, session.csrfToken).then(() => refreshAccount(session)).then(() => setNotice('Occurrence skipped')).catch(() => setNotice('Could not skip occurrence')); return; } setData((old) => ({ ...old, schedules: old.schedules.map((s) => s.id === id ? { ...s, pending: false } : s) })); setNotice('Occurrence skipped'); };
   const confirmOccurrence = async (item: Schedule) => {
     if (session) { const categoryId = data.categories.find((c) => c.kind === item.kind && c.name === item.category)?.id || null; await apiRequest(`/recurring/occurrences/${item.id}/confirm`, { description: item.name, categoryId, kind: item.kind, amount: item.amount, date: item.nextDate, merchant: item.merchant || '', note: item.note || '' }, session.csrfToken); try { await refreshAccount(session); } catch { setAccountError('Your transaction was saved, but your account could not be refreshed. Reload to continue.'); return; } setNotice('Occurrence added to transactions'); return; }
@@ -719,10 +668,19 @@ export default function PocketBuddyApp() {
     } catch { setNotice('Could not sign out. Try again.'); }
   }
 
-  if (authPage) return <div className="auth-screen"><RouteProgress active={routePending}/><Link className="wordmark" href="/"><BrandMark/>pocket buddy</Link><AuthContent key={pathname} path={pathname} go={navigate} goBack={goBack} notify={setNotice} setSession={setSession}/>{notice && <div className="toast">{notice}</div>}{discardDialog}</div>;
+  async function resetDemo() {
+    if (!session || session.user.accountType !== 'demo' || resetBusy) return;
+    if (!window.confirm('Reset this demo account to fresh sample data? Your current session stays active and other sessions are signed out.')) return;
+    setResetBusy(true);
+    try { await apiRequest('/auth/demo/reset', {}, session.csrfToken); await refreshAccount(session); setNotice('Demo data reset'); }
+    catch (error) { setNotice(error instanceof Error ? error.message : 'Could not reset demo data'); }
+    finally { setResetBusy(false); }
+  }
+
+  if (authPage) return <div className="auth-screen"><RouteProgress active={routePending}/><Link className="wordmark" href="/"><BrandMark/>pocket buddy</Link><AuthContent key={pathname} path={pathname} demoExpired={searchParams.get('demoExpired') === '1'} go={navigate} goBack={goBack} notify={setNotice} setSession={setSession}/>{notice && <div className="toast">{notice}</div>}{discardDialog}</div>;
 
   if (sessionError) return <div className="auth-screen"><Card><p role="alert">{sessionError}</p><Button onClick={() => void restoreSession()}>Retry</Button></Card></div>;
-  if (!sessionReady || (session && (accountLoading || (!accountError && dataMode !== 'account'))) || (!session && dataMode !== 'demo')) return <AccountLoading/>;
+  if (!sessionReady || (session && (accountLoading || (!accountError && dataMode !== 'account'))) || !session) return <AccountLoading/>;
   if (session && accountError) return <div className="auth-screen"><Card><p role="alert">{accountError}</p><Button onClick={signOut}>Sign out</Button>{notice && <p role="alert">{notice}</p>}</Card></div>;
   const navItem = nav.find((item) => item.href === pathname || (item.href !== '/' && pathname.startsWith(item.href)));
   return <div className="app-frame"><RouteProgress active={routePending}/>{discardDialog}
@@ -734,10 +692,11 @@ export default function PocketBuddyApp() {
     <div className="app-workspace">
       <header className={`mobile-account-bar${hasScrolled ? ' is-scrolled' : ''}`}><Link className="wordmark" href="/"><BrandMark/>pocket buddy</Link><MobileAccountMenu session={session}/></header>
       <main className={`app-content${pathname === '/transactions' ? ' transactions-content' : ''}${['/transactions', '/transactions/recently-deleted', '/categories', '/budgets', '/recurring', '/recurring/review'].includes(pathname) ? ' list-page' : ''}`}>
+        {session.user.accountType === 'demo' && <section className="demo-banner" aria-label="Temporary demo account"><div><strong>Temporary demo</strong><p>Data is deleted automatically. Don’t enter sensitive personal financial information. Receipt scanning is unavailable.</p></div><Button onClick={() => void resetDemo()} disabled={resetBusy}>{resetBusy ? 'Resetting…' : 'Reset sample data'} <RotateCcw size={15}/></Button></section>}
         <div className="page-heading"><div><div className="page-title-row">{['transactions', 'budgets', 'recurring', 'categories'].includes(parts[0]) && parts[1] && !parts[2] && !['new', 'scan'].includes(parts[1]) && <button type="button" className="icon-button page-back" aria-label="Go back" onClick={() => goBack(`/${parts[0]}`)}><ArrowLeft size={19}/></button>}<h1>{pageTitle}</h1><PageHint path={pathname}/></div></div>{pageAction(pathname)}</div>
         {pathname === '/' && <Dashboard data={data} cash={cash} income={incomeTotal} expenses={expenseTotal} month={selectedMonth} maxMonth={currentMonth} onMonthChange={setSelectedMonth} transactions={monthTransactions} animateBalance={balanceHighlightAvailable} onBalanceHighlightConsumed={() => { balanceHighlightHasPlayed = true; setBalanceHighlightAvailable(false); }} onConfirm={confirmOccurrence} onSkip={skipOccurrence} />}
         {pathname === '/transactions' && <TransactionsPage items={filteredTransactions} all={data.transactions} currency={data.currency} search={search} setSearch={setSearch} kindFilter={kindFilter} setKindFilter={setKindFilter} categoryFilter={categoryFilter} setCategoryFilter={setCategoryFilter} dateFrom={dateFrom} setDateFrom={setDateFrom} dateTo={dateTo} setDateTo={setDateTo} categories={data.categories} onDelete={removeTransaction} onExport={exportCSV}/ >}
-        {pathname === '/transactions/new' && ready && <TransactionEntryPage defaultMode={data.transactionEntryDefault ?? 'scan'} categories={data.categories} currency={data.currency} onSave={addTransaction} onCommit={addTransactions} fileName={scanFile} setFileName={setScanFile} drafts={drafts} setDrafts={setDrafts} onDone={() => { setDrafts([]); setScanFile(''); }} extractImage={session ? async (file) => {
+        {pathname === '/transactions/new' && ready && <TransactionEntryPage defaultMode={data.transactionEntryDefault ?? 'scan'} allowScan={session.user.accountType !== 'demo'} categories={data.categories} currency={data.currency} onSave={addTransaction} onCommit={addTransactions} fileName={scanFile} setFileName={setScanFile} drafts={drafts} setDrafts={setDrafts} onDone={() => { setDrafts([]); setScanFile(''); }} extractImage={session && session.user.accountType !== 'demo' ? async (file) => {
           const result = await apiUpload<{ drafts: Array<{ description: string; kind: Kind; amount: number; date: string; merchant: string; note: string; category: string; uncertainFields: string[] }> }>('/transactions/extract', file, session.csrfToken);
           return result.drafts.map((draft, index) => ({ id: `extract-${Date.now()}-${index}`, name: draft.description, kind: draft.kind, amount: draft.amount, date: draft.date, merchant: draft.merchant, note: draft.note, category: data.categories.some((category) => category.name === draft.category && category.kind === draft.kind) ? draft.category : '', uncertainFields: draft.uncertainFields || [] }));
         } : undefined} />}
@@ -868,9 +827,9 @@ function TransactionsPage({ items, all, currency, search, setSearch, kindFilter,
   </>;
 }
 
-function TransactionEntryPage({ defaultMode, categories, currency, onSave, onCommit, fileName, setFileName, drafts, setDrafts, onDone, extractImage }: { defaultMode: 'scan' | 'manual'; categories: Category[]; currency: string; onSave: (tx: Omit<Transaction, 'id'>, id?: string) => void | Promise<void>; onCommit: (items: Omit<Transaction, 'id'>[]) => Promise<void> | void; fileName: string; setFileName: (name: string) => void; drafts: Transaction[]; setDrafts: (drafts: Transaction[]) => void; onDone: () => void; extractImage?: (file: File) => Promise<Transaction[]> }) {
-  const [mode, setMode] = useState<'scan' | 'manual'>(defaultMode);
-  if (mode === 'manual') return <TransactionForm categories={categories} currency={currency} onSave={onSave} onBackToScan={() => requestDiscard(() => setMode('scan'))}/>;
+function TransactionEntryPage({ defaultMode, allowScan = true, categories, currency, onSave, onCommit, fileName, setFileName, drafts, setDrafts, onDone, extractImage }: { defaultMode: 'scan' | 'manual'; allowScan?: boolean; categories: Category[]; currency: string; onSave: (tx: Omit<Transaction, 'id'>, id?: string) => void | Promise<void>; onCommit: (items: Omit<Transaction, 'id'>[]) => Promise<void> | void; fileName: string; setFileName: (name: string) => void; drafts: Transaction[]; setDrafts: (drafts: Transaction[]) => void; onDone: () => void; extractImage?: (file: File) => Promise<Transaction[]> }) {
+  const [mode, setMode] = useState<'scan' | 'manual'>(allowScan ? defaultMode : 'manual');
+  if (mode === 'manual') return <TransactionForm categories={categories} currency={currency} onSave={onSave} onBackToScan={allowScan ? () => requestDiscard(() => setMode('scan')) : undefined}/>;
   return <ScanPage fileName={fileName} setFileName={setFileName} drafts={drafts} setDrafts={setDrafts} categories={categories} currency={currency} onCommit={onCommit} onDone={onDone} extractImage={extractImage} onManualEntry={() => requestDiscard(() => { setFileName(''); setDrafts([]); setMode('manual'); })}/>;
 }
 
@@ -1308,23 +1267,31 @@ function AccountSettings({ session, onSaveName, onSignOut, onDelete }: { session
         </form>
       </Modal.Content>
     </Modal.Root>
-    <Card className="account-settings"><div className="card-heading"><div><span className="section-kicker">SIGN-IN &amp; SAFETY</span><h2>Account security</h2></div><ShieldCheck size={18}/></div><p className="settings-description">{session ? 'Your transactions, categories, budgets and money settings are saved to your account. Manage scheduled transactions from the Scheduled page.' : 'Sign in to manage your account.'}</p><Link href="/forgot-password" className="security-row"><span><strong>Password</strong><small>Reset your password</small></span><ArrowRight size={16}/></Link><div className="account-buttons"><Button onClick={onSignOut}><LogOut size={15}/>{session ? 'Sign out' : 'Sign in'}</Button>{session && <Button onClick={() => setConfirm(true)} variant="danger"><Trash2 size={15}/>Delete account</Button>}</div></Card>
+    <Card className="account-settings"><div className="card-heading"><div><span className="section-kicker">SIGN-IN &amp; SAFETY</span><h2>Account security</h2></div><ShieldCheck size={18}/></div><p className="settings-description">{session ? 'Your transactions, categories, budgets and money settings are saved to your account. Manage scheduled transactions from the Scheduled page.' : 'Sign in to manage your account.'}</p><>{session?.user.accountType !== 'demo' && <Link href="/forgot-password" className="security-row"><span><strong>Password</strong><small>Reset your password</small></span><ArrowRight size={16}/></Link>}</><div className="account-buttons"><Button onClick={onSignOut}><LogOut size={15}/>{session ? 'Sign out' : 'Sign in'}</Button>{session && session.user.accountType !== 'demo' && <Button onClick={() => setConfirm(true)} variant="danger"><Trash2 size={15}/>Delete account</Button>}</div></Card>
     <Modal.Root opened={confirm} onClose={() => { if (!busy) { setConfirm(false); setPassword(''); setError(''); } }} unstyled><Modal.Overlay className="radix-dialog-overlay"/><Modal.Content classNames={{ content: "commit-review-dialog" }} transitionProps={{ transition: "fade" }}><div className="commit-review-heading"><Modal.Title className="dialog-title">Delete account</Modal.Title><button type="button" className="icon-button" aria-label="Close confirmation" disabled={busy} onClick={() => setConfirm(false)}><X size={18}/></button></div><form onSubmit={deleteAccount}><p>Access ends immediately. Permanent cleanup is scheduled after a 30-day recovery period and may take longer while the service sleeps.</p><Field label="Password" required><input required type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)}/></Field>{error && <p className="form-error" role="alert">{error}</p>}<div className="form-actions"><Button onClick={() => setConfirm(false)} disabled={busy}>Cancel</Button><Button type="submit" variant="danger" disabled={!password || busy}>{busy ? 'Deleting…' : 'Delete account'}</Button></div></form></Modal.Content></Modal.Root>
   </div>;
 }
 
-function AuthContent({ path, go, goBack, notify, setSession }: { path: string; go: (path: string) => void; goBack: (fallback: string) => void; notify: (s: string) => void; setSession: (session: Session | null) => void }) {
+function AuthContent({ path, demoExpired, go, goBack, notify, setSession }: { path: string; demoExpired: boolean; go: (path: string) => void; goBack: (fallback: string) => void; notify: (s: string) => void; setSession: (session: Session | null) => void }) {
   const [email, setEmail] = useState(''); const [name, setName] = useState(''); const [password, setPassword] = useState(''); const [error, setError] = useState(''); const [submitted, setSubmitted] = useState(false); const [busy, setBusy] = useState(false); const [token, setToken] = useState('');
   const isSignIn = path === '/sign-in'; const isSignUp = path === '/sign-up'; const isVerify = path === '/verify-email'; const isForgot = path === '/forgot-password'; const isReset = path === '/reset-password';
   const [registrationAvailability, setRegistrationAvailability] = useState<'loading' | 'enabled' | 'disabled' | 'unavailable'>('loading');
+  const [demoAvailability, setDemoAvailability] = useState<'loading' | 'enabled' | 'disabled' | 'unavailable'>('loading');
+  const [configAttempt, setConfigAttempt] = useState(0);
   useEffect(() => {
     if (!isSignUp && !isSignIn) return;
     let active = true;
-    apiRequest<{ publicRegistrationEnabled: boolean }>('/auth/config').then((config) => {
-      if (active) setRegistrationAvailability(config.publicRegistrationEnabled ? 'enabled' : 'disabled');
-    }).catch(() => { if (active) setRegistrationAvailability('unavailable'); });
+    apiRequest<{ publicRegistrationEnabled: boolean; demoEnabled: boolean }>('/auth/config').then((config) => {
+      if (active) { setRegistrationAvailability(config.publicRegistrationEnabled ? 'enabled' : 'disabled'); setDemoAvailability(config.demoEnabled ? 'enabled' : 'disabled'); }
+    }).catch(() => { if (active) { setRegistrationAvailability('unavailable'); setDemoAvailability('unavailable'); } });
     return () => { active = false; };
-  }, [isSignIn, isSignUp]);
+  }, [isSignIn, isSignUp, configAttempt]);
+  async function startDemo() {
+    setError(''); setBusy(true);
+    try { const result = await apiRequest<Session>('/auth/demo', {}); setSession(result); notify('Demo started'); go('/'); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Could not start demo. Please try again.'); }
+    finally { setBusy(false); }
+  }
   const tokenRef = useRef('');
   const [linkStatus, setLinkStatus] = useState<'checking' | 'valid' | 'invalid' | 'unavailable'>('checking');
   const [linkCheckAttempt, setLinkCheckAttempt] = useState(0);
@@ -1348,5 +1315,5 @@ function AuthContent({ path, go, goBack, notify, setSession }: { path: string; g
   }
   if (submitted) return <Card className="auth-card"><span className="auth-icon"><ShieldCheck size={23}/></span><h1>{isSignUp || isForgot ? 'Check your inbox' : isVerify ? 'Email verified' : 'Password changed'}</h1><p>{isSignUp ? 'If this email can be used to create an account, you’ll receive a verification link. Please wait a minute between requests.' : isForgot ? 'If an account exists for this email, you’ll receive a link to reset your password.' : 'You can now sign in.'}</p><Button href="/sign-in" variant="primary">Continue to sign in <ArrowRight size={15}/></Button></Card>;
   if (isSignUp && registrationAvailability !== 'enabled') return <Card className="auth-card"><span className="auth-icon"><ShieldCheck size={23}/></span><h1>{getTitle(path)}</h1><p role="status">{registrationAvailability === 'loading' ? 'Checking registration availability…' : registrationAvailability === 'disabled' ? 'New account registration is temporarily unavailable. Existing users can still sign in.' : 'Registration availability could not be checked. Please try again later.'}</p><Button href="/sign-in" variant="primary">Go to sign in <ArrowRight size={15}/></Button></Card>;
-  return <Card className="auth-card"><span className="auth-icon">{isSignIn ? <Wallet size={22}/> : <Sparkles size={22}/>}</span><h1>{isVerify ? 'Verify your email' : getTitle(path)}</h1>{isVerify && <p>Choose a password to finish setting up your account.</p>}<form onSubmit={submit}>{isSignUp && <Field label="Name" required><input required type="text" autoComplete="name" maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name"/></Field>}{!isVerify && !isReset && <Field label="Email address" required><input required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com"/></Field>}{!isForgot && !isSignUp && <Field label={isVerify ? 'Create password' : isReset ? 'New password' : 'Password'} required hint={isSignIn ? undefined : 'At least 12 characters.'}><input required minLength={isSignIn ? 1 : 12} maxLength={128} type="password" autoComplete={isVerify || isReset ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••"/></Field>}{(isVerify || isReset) && !token && <p className="form-error">Open the link from your email to continue.</p>}{error && <p className="form-error" role="alert">{error}</p>}<div className="auth-actions">{isSignIn && demoAccountEmail && demoAccountPassword && <Button type="button" variant="secondary" onClick={() => { setEmail(demoAccountEmail); setPassword(demoAccountPassword); setError(''); }}>Demo</Button>}<Button type="submit" variant="primary" disabled={busy || (isSignUp && !name.trim()) || ((isVerify || isReset) && !token) || (!isVerify && !isReset && !/^[^\s@]+@[^\s@]+$/.test(email)) || (!isForgot && !isSignUp && password.length < (isSignIn ? 1 : 12))}>{busy ? 'Please wait…' : isSignIn ? 'Sign in' : isSignUp ? 'Send verification link' : isForgot ? 'Send reset link' : isVerify ? 'Verify and create account' : 'Save new password'}<ArrowRight size={15}/></Button></div></form>{isSignIn && <Link className="auth-inline" href="/forgot-password">Forgot password?</Link>}<div className="auth-foot">{isSignIn ? (registrationAvailability === 'enabled' ? <>New to Pocket Buddy? <Link href="/sign-up">Create an account</Link></> : registrationAvailability === 'disabled' ? 'New account registration is temporarily unavailable.' : registrationAvailability === 'unavailable' ? 'Registration availability could not be checked.' : 'Checking registration availability…') : isSignUp ? <>Already have an account? <Link href="/sign-in">Sign in</Link></> : <button type="button" className="auth-back" onClick={() => goBack('/sign-in')}>Back</button>}</div></Card>;
+  return <Card className="auth-card"><span className="auth-icon">{isSignIn ? <Wallet size={22}/> : <Sparkles size={22}/>}</span><h1>{isVerify ? 'Verify your email' : getTitle(path)}</h1>{demoExpired && <p className="form-error" role="status">Your demo session expired. Demo data cannot be recovered; start a new demo to continue.</p>}{isVerify && <p>Choose a password to finish setting up your account.</p>}{isSignIn && demoAvailability === 'enabled' && <div className="demo-signin"><p>Try Pocket Buddy with a temporary account and sample financial data. Data is deleted automatically. Don’t enter sensitive personal financial information.</p><Button type="button" variant="secondary" disabled={busy} onClick={() => void startDemo()}>Sign in as demo <ArrowRight size={15}/></Button></div>}{isSignIn && demoAvailability === 'unavailable' && <div role="status"><p>Demo availability could not be checked. Please check your connection and retry.</p><Button type="button" onClick={() => { setDemoAvailability('loading'); setRegistrationAvailability('loading'); setConfigAttempt((attempt) => attempt + 1); }}>Try again</Button></div>}<form onSubmit={submit}>{isSignUp && <Field label="Name" required><input required type="text" autoComplete="name" maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name"/></Field>}{!isVerify && !isReset && <Field label="Email address" required><input required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com"/></Field>}{!isForgot && !isSignUp && <Field label={isVerify ? 'Create password' : isReset ? 'New password' : 'Password'} required hint={isSignIn ? undefined : 'At least 12 characters.'}><input required minLength={isSignIn ? 1 : 12} maxLength={128} type="password" autoComplete={isVerify || isReset ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••"/></Field>}{(isVerify || isReset) && !token && <p className="form-error">Open the link from your email to continue.</p>}{error && <p className="form-error" role="alert">{error}</p>}<div className="auth-actions"><Button type="submit" variant="primary" disabled={busy || (isSignUp && !name.trim()) || ((isVerify || isReset) && !token) || (!isVerify && !isReset && !/^[^\s@]+@[^\s@]+$/.test(email)) || (!isForgot && !isSignUp && password.length < (isSignIn ? 1 : 12))}>{busy ? 'Please wait…' : isSignIn ? 'Sign in' : isSignUp ? 'Send verification link' : isForgot ? 'Send reset link' : isVerify ? 'Verify and create account' : 'Save new password'}<ArrowRight size={15}/></Button></div></form>{isSignIn && <Link className="auth-inline" href="/forgot-password">Forgot password?</Link>}<div className="auth-foot">{isSignIn ? (registrationAvailability === 'enabled' ? <>New to Pocket Buddy? <Link href="/sign-up">Create an account</Link></> : registrationAvailability === 'disabled' ? 'New account registration is temporarily unavailable.' : registrationAvailability === 'unavailable' ? 'Registration availability could not be checked.' : 'Checking registration availability…') : isSignUp ? <>Already have an account? <Link href="/sign-in">Sign in</Link></> : <button type="button" className="auth-back" onClick={() => goBack('/sign-in')}>Back</button>}</div></Card>;
 }

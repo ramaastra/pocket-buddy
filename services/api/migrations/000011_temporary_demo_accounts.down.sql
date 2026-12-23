@@ -1,0 +1,21 @@
+DROP TRIGGER IF EXISTS demo_occurrence_quota ON recurring_occurrences;
+DROP TRIGGER IF EXISTS demo_recurring_quota ON recurring_transactions;
+DROP TRIGGER IF EXISTS demo_budget_quota ON budgets;
+DROP TRIGGER IF EXISTS demo_category_quota ON categories;
+DROP TRIGGER IF EXISTS demo_transaction_quota ON transactions;
+DROP FUNCTION IF EXISTS enforce_demo_insert_quota();
+DROP TRIGGER IF EXISTS demo_occurrence_mutation_lock ON recurring_occurrences;
+DROP TRIGGER IF EXISTS demo_recurring_mutation_lock ON recurring_transactions;
+DROP TRIGGER IF EXISTS demo_budget_mutation_lock ON budgets;
+DROP TRIGGER IF EXISTS demo_category_mutation_lock ON categories;
+DROP TRIGGER IF EXISTS demo_transaction_mutation_lock ON transactions;
+DROP FUNCTION IF EXISTS serialize_demo_owner_mutation();
+DROP TABLE IF EXISTS demo_usage;
+DROP TABLE IF EXISTS demo_daily_provisions;
+DROP TABLE IF EXISTS retired_shared_demo_accounts;
+DROP TABLE IF EXISTS demo_limits;
+ALTER TABLE sessions DROP COLUMN IF EXISTS last_activity_at;
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_demo_lifecycle_check;
+DROP INDEX IF EXISTS users_demo_expiry_idx;
+ALTER TABLE users DROP COLUMN IF EXISTS demo_revoked_at, DROP COLUMN IF EXISTS demo_idle_expires_at,
+    DROP COLUMN IF EXISTS demo_expires_at, DROP COLUMN IF EXISTS account_type;

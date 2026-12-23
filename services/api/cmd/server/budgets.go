@@ -143,6 +143,7 @@ func saveBudget(db *gorm.DB, update bool) gin.HandlerFunc {
 		case errors.Is(err, errBudgetConflict):
 			c.JSON(409, gin.H{"error": "A budget already exists for this category and period"})
 		case err != nil:
+			if writeDemoWriteError(c, err) { return }
 			c.JSON(500, gin.H{"error": "Could not save budget"})
 		default:
 			status := 201

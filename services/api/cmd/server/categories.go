@@ -139,6 +139,7 @@ func saveCategory(db *gorm.DB, update bool) gin.HandlerFunc {
 		case errors.Is(err, errCategoryInvalid):
 			c.JSON(400, gin.H{"error": "Invalid category or parent"})
 		case err != nil:
+			if writeDemoWriteError(c, err) { return }
 			c.JSON(500, gin.H{"error": "Could not save category"})
 		default:
 			status := 201

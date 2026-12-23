@@ -20,6 +20,7 @@ export async function apiRequest<T>(path: string, body?: unknown, csrfToken?: st
   });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
+    if (response.status === 401 && result.code === 'demo_expired' && typeof window !== 'undefined') window.dispatchEvent(new Event('pocket-buddy-demo-expired'));
     throw new ApiError(typeof result.error === 'string' ? result.error : 'Could not reach the server. Try again.', response.status, typeof result.code === 'string' ? result.code : undefined);
   }
   const bodyText = await response.text();
@@ -35,6 +36,7 @@ export async function apiUpload<T>(path: string, file: File, csrfToken: string):
   });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
+    if (response.status === 401 && result.code === 'demo_expired' && typeof window !== 'undefined') window.dispatchEvent(new Event('pocket-buddy-demo-expired'));
     throw new ApiError(typeof result.error === 'string' ? result.error : 'Could not reach the server. Try again.', response.status, typeof result.code === 'string' ? result.code : undefined);
   }
   return await response.json() as T;

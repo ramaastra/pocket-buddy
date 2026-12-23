@@ -109,6 +109,7 @@ func saveTransactionsBatch(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		if err != nil {
+			if writeDemoWriteError(c, err) { return }
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not save transactions"})
 			return
 		}
@@ -316,6 +317,7 @@ func saveTransaction(db *gorm.DB, update bool) gin.HandlerFunc {
 			return
 		}
 		if err != nil {
+			if writeDemoWriteError(c, err) { return }
 			c.JSON(500, gin.H{"error": "Could not save transaction"})
 			return
 		}

@@ -1,0 +1,110 @@
+# Full-stack temporary demo
+
+This document describes the implementation on `feat/full-stack-demo`. The feature is disabled by default. Enabling it publicly requires the release prerequisites below; a merge alone must not activate it.
+
+## Approved decisions
+
+| Decision | Implementation |
+|---|---|
+| ADR-4D-001 lifetime | Sliding 30-minute idle deadline and fixed 24-hour hard expiry; backend checks both on each authenticated request. |
+| ADR-4D-002 receipt scanning | Extraction is rejected by demo lifecycle middleware before any provider call; frontend scan entry is hidden. |
+| ADR-4D-003 reset | Account row lock and transaction, canonical reseed, preserve identity/hard expiry/current session, revoke other sessions, rolling hourly cap. |
+| ADR-4D-004 expiry UX | `demo_expired` returns 401; frontend clears session state and routes to sign-in with an expiry notice. No implicit re-provisioning or local fallback. |
+| ADR-4D-005 resource caps | PostgreSQL advisory admission lock and durable daily counter; retained/active account limits; per-account trigger counters. |
+| ADR-4D-006 emergency disable | `DEMO_ENABLED=false` blocks access and provisioning; startup durably revokes demo accounts and deletes sessions. Restart is required for environment changes. |
+| ADR-4D-007 legacy retirement | Shared credential/local demo removed; production requires one owner-verified UUID and retires only that account, without email matching or immediate physical financial-data deletion. |
+| ADR-4D-008 quotas | Configurable limits and UTC daily window; account quotas count cumulative user creates and are not refunded by delete/reset/restore. Per-IP request limiter is process-local and supplementary. |
+| ADR-4D-009 activity persistence | Qualifying activity extends idle expiry at most once per minute; passive `/auth/me`, logout, and recurring sync are excluded. Hard expiry never changes. |
+| ADR-4D-010 logging | Reuses `slog` and `X-Request-ID`; event metadata excludes IPs, financial fields, secrets, bodies, and raw URLs. Provider retention remains unverified. |
+| ADR-4D-011 recovery | Pre-exposure restore checklist requires demo disabled, session revocation, expiry reconciliation, registered-data verification, and owner approval. Synthetic backup/restore rehearsal remains a release prerequisite. |
+
+## Architecture and lifecycle
+
+```mermaid
+sequenceDiagram
+  participant Browser
+  participant API
+  participant PostgreSQL
+  Browser->>API: GET /api/auth/config
+  API-->>Browser: registration and demo flags
+  Browser->>API: POST /api/auth/demo
+  API->>PostgreSQL: admission lock, quotas, account, seed, session
+  PostgreSQL-->>API: committed isolated account
+  API-->>Browser: secure session and CSRF cookie
+  Browser->>API: account-scoped requests
+  API->>PostgreSQL: ownership and lifecycle checks
+```
+
+Temporary users have `account_type=demo`, a hard expiry, idle expiry, and a durable revocation timestamp. The hard expiry is 24 hours from provisioning and is never extended. Qualifying authenticated activity extends the 30-minute idle expiry no more often than once a minute; `/auth/me`, recurring synchronization, logout, and unauthenticated requests do not count. A browser cookie expires at the idle deadline. Every authenticated request checks enabled status and both deadlines in PostgreSQL, so cleanup timing does not authorize access.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Active: atomic provisioning
+  Active --> Active: qualifying activity / reset (hard expiry unchanged)
+  Active --> Expired: idle deadline or hard deadline
+  Active --> Revoked: emergency disable or other-session reset
+  Expired --> Deleted: bounded cleanup when API is awake
+  Revoked --> Deleted: bounded cleanup when API is awake
+```
+
+Provisioning takes one PostgreSQL transaction-scoped advisory lock for global admission, then checks retained, active, and UTC daily counts. Account, seed records, usage row, daily counter, and session are committed together. A failed transaction leaves none of them. Demo IDs and all resource ownership come from authenticated server context.
+
+Reset locks the account row, applies a three-resets-per-rolling-hour counter, removes the account’s sample resources, reseeds through the canonical seed function, preserves hard expiry and the current session, and deletes other sessions in one transaction. Resource writes also lock the owning account and durable quota triggers count cumulative creates; deletion and reset do not refund write budget. Seed inserts use a transaction-local bypass and remain distinct from visitor-created usage.
+
+## API
+
+| Method and route | Access | Behavior |
+|---|---|---|
+| `GET /api/auth/config` | Public | Returns `publicRegistrationEnabled` and `demoEnabled`; no credentials. |
+| `POST /api/auth/demo` | Public, exact configured Origin | Creates an isolated account and session. `201`; `503 demo_disabled` / `demo_capacity`; `429 demo_rate_limited` with `Retry-After`; `500 demo_unavailable` on unexpected failure. Safe retry creates a new account rather than taking over a prior one. |
+| `POST /api/auth/demo/reset` | Demo session, Origin and CSRF required | Atomically reseeds, keeps current session and original expiry; `200`, `401 demo_expired`, `403 demo_forbidden`, or `429 demo_limit_reached`. |
+| `GET /api/auth/me` | Existing session | Returns identity with `accountType`; demo identity includes `expiresAt`. |
+
+Demo sessions use the existing secure, HttpOnly, SameSite cookie and CSRF architecture. Receipt extraction and account deletion return `403` for demos. Verification, password recovery and credential routes are not usable to turn a demo into a registered account. Registration availability remains independent.
+
+## Schema and quotas
+
+Migration `000011_temporary_demo_accounts` adds lifecycle fields and checks to users, last activity to sessions, `demo_daily_provisions`, `demo_usage`, singleton `demo_limits`, and a minimal legacy-retirement tombstone so API startup remains idempotent after the normal 30-day account purge. The demo expiry index supports cleanup. Triggers enforce cumulative create quotas and serialize demo resource mutation against reset. The down migration removes only these demo structures; production rollback must use the operational rollback procedure rather than applying it blindly.
+
+All limits are configurable with positive integer environment variables. Defaults are active accounts 25, daily provisioning 100 per UTC calendar day, retained accounts 150 (including logically expired accounts awaiting deletion), new transactions 100, user-created categories 30, budgets 20, recurring schedules 20, occurrences 100, resets 3 per rolling hour, and 5 creation requests per observed peer IP in a process-local rolling hour. Seed data is excluded from visitor cumulative write counters. Deletes, soft deletes, reset, and restoration do not refund cumulative create budgets. The daily counter is stored durably until the next day; cleanup removes older counter rows. Global active/retained/daily admissions are serialized in PostgreSQL and survive process restarts.
+
+The IP limiter is supplementary and process-local. Trusted forwarded headers remain disabled; behind a proxy, Gin may observe a proxy peer rather than an end-user address. We do not introduce proxy trust or store raw IPs. Global caps remain the hard resource boundary. Receipt scans are capped at zero for demo accounts and no external provider is called.
+
+## Events and privacy
+
+Demo events use Go `log/slog` and the Phase 3 request correlation ID. Event metadata is limited to event/reason, request ID, and demo account ID where available. Never log IP, financial data, cookies, CSRF, tokens, bodies, receipt content, or raw URL. Request URL logging remains disabled because query parameters can contain financial search terms. Logs currently represent request-time/maintenance-time events only; this is not durable product analytics. Provider-side retention has not been verified and remains an owner release prerequisite.
+
+## Cleanup, recovery, and operations
+
+Startup runs a cleanup batch; an in-process timer runs hourly while the API is awake. Each cleanup removes at most 25 expired/revoked demo users with `FOR UPDATE SKIP LOCKED`, cascading only their account-owned records. Render Free sleep/restart delays physical erasure; hard and idle expiry still deny access. The retained-account cap limits accumulation while cleanup is delayed. No keep-alive or paid scheduler is used.
+
+Emergency disablement: set `DEMO_ENABLED=false` in the API environment and restart the API. On startup, the service durably marks every temporary demo account revoked and deletes its sessions. New provisioning is rejected; protected demo requests are rejected even if an old session cookie remains. Re-enabling does not clear revocation. Do not re-enable until the owner has reviewed retained demo data and capacity.
+
+Before any restored database is exposed, keep demo disabled and restart the API to revoke restored demo sessions, reconcile expired/revoked demo accounts, verify registered-account integrity and quota state, then obtain owner approval before enabling demos. Test this with disposable synthetic PostgreSQL backup/restore copies. Restore safety has not been exercised in this implementation environment unless the test report explicitly says otherwise.
+
+## Legacy account and release gates
+
+The old shared account is not classified or deleted by email. Before deploying this backend, an owner must identify the legacy account UUID using a trusted private administrative process and configure that exact UUID. Production startup requires `LEGACY_SHARED_DEMO_USER_ID` containing the UUID privately verified by the owner. After migration and before serving, startup atomically converts only that exact registered UUID to `retired_demo`, stamps revocation, clears its credential and verification state, marks it soft-deleted, and deletes its sessions and auth tokens. Financial rows remain under the existing 30-day deleted-account recovery/purge policy; no immediate physical account-data deletion occurs. The operation is idempotent; another account type fails closed. It does not match by email and cleanup excludes `retired_demo`. The owner must verify the ID carefully because a wrong valid UUID would retire that exact account. Remove legacy `DEMO_ACCOUNT_EMAIL` / `DEMO_ACCOUNT_PASSWORD` and frontend-prefill settings. Do not use broad email-only deletion. Keep the variable unset until a verified UUID is ready; production API startup then fails closed.
+
+Release order: review and merge additive API migration/backend first while `DEMO_ENABLED=false`; satisfy legacy retirement gate; deploy API and verify registered-user paths; deploy frontend; validate synthetic/controlled demo behavior; only then consider owner-controlled demo activation. Existing Phase 3 release gates remain authoritative. Rollback to a backend without demo enforcement requires demo disablement, durable revocation, and owner-controlled retirement/deletion of temporary accounts before older code is exposed. Additive schema compatibility alone is insufficient.
+
+## Local testing and known limitations
+
+Use the repository’s disposable PostgreSQL 17 development/test services and never production data. Set `DEMO_ENABLED=true` only in local development to show the CTA. `render.yaml` keeps it false. Database-backed tests should use the repository test URL guard for a local database named `pocket_buddy_test`.
+
+Known limitations to review before release: the per-IP creation limiter is process-local; current API logging and account cleanup are not guaranteed while Render sleeps; free-tier capacity and provider log retention were not independently measured; demo settings are intentionally limited to existing safe account-scoped APIs; production restore rehearsal and owner retirement steps remain mandatory. No paid dependency is added.
+
+## Release acceptance checklist
+
+- Unauthenticated `/` ends at sign-in; demo CTA appears only when `GET /api/auth/config` says enabled; backend outage is shown as unavailable, not signed out.
+- Successful provisioning creates one unique account, seven synthetic categories, ten recent transactions, three budgets, two recurring schedules, and one secure session in one transaction.
+- Two accounts cannot read or mutate each other’s resource IDs; signed-in registered workflows continue to pass their existing regression suite.
+- Idle expiry, hard expiry, and emergency revocation each deny protected API requests before physical cleanup. Re-enabling does not restore old sessions.
+- Reset preserves user ID, hard expiry, and current session; other sessions stop working; rows match a fresh canonical seed; concurrent reset/mutations leave either the prior or reset state, never a partial mix.
+- At each configured quota boundary, the next write/provision is rejected without a partial record, and concurrent requests cannot exceed the cap.
+- Demo requests never call receipt extraction or email delivery; password recovery, account deletion, and registration conversion remain unavailable.
+- Logs contain event, safe reason, route template/status where applicable, request ID, and demo ID only; synthetic sentinel secrets, IPs, amounts, descriptions, notes, and bodies are absent.
+- Cleanup deletes only expired/revoked demo accounts in bounded batches; registered and `retired_demo` rows remain untouched. Repeat cleanup succeeds after interruption.
+- Before restore exposure: keep disabled, restart to revoke restored demo sessions, inspect and reconcile expired demo accounts and relevant deletion state, verify registered-account integrity, exercise recovery with synthetic data, and obtain owner approval.
+
+The local Go suite validates migration, provisioning, quota enforcement, concurrent admission, reset, cleanup exclusion, and exact legacy retirement. Browser expiry/reset/two-session tests, a synthetic full backup/restore rehearsal, provider log-retention verification, and production smoke remain outstanding owner or environment checks.

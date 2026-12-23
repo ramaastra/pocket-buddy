@@ -135,6 +135,7 @@ func syncRecurring(db *gorm.DB) gin.HandlerFunc {
 			}
 			return materializeRecurring(tx, user, date)
 		}); err != nil {
+			if writeDemoWriteError(c, err) { return }
 			c.JSON(500, gin.H{"error": "Could not update occurrences"})
 			return
 		}
@@ -237,6 +238,7 @@ func saveRecurring(db *gorm.DB, update bool) gin.HandlerFunc {
 			return
 		}
 		if err != nil {
+			if writeDemoWriteError(c, err) { return }
 			c.JSON(500, gin.H{"error": "Could not save schedule"})
 			return
 		}
@@ -338,6 +340,7 @@ func resolveOccurrence(db *gorm.DB, confirm bool) gin.HandlerFunc {
 			return
 		}
 		if err != nil {
+			if writeDemoWriteError(c, err) { return }
 			c.JSON(500, gin.H{"error": "Could not update occurrence"})
 			return
 		}

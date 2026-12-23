@@ -25,12 +25,16 @@ import (
 )
 
 type User struct {
-	ID             string `gorm:"type:uuid;primaryKey" json:"id"`
-	Email          string `gorm:"uniqueIndex;not null" json:"email"`
-	Name           string `gorm:"not null;default:''" json:"name"`
-	Currency       string `gorm:"default:IDR" json:"currency"`
-	Locale         string `gorm:"default:id-ID" json:"locale"`
-	OpeningBalance int64  `gorm:"default:0" json:"openingBalance"`
+	ID                string     `gorm:"type:uuid;primaryKey" json:"id"`
+	Email             string     `gorm:"uniqueIndex;not null" json:"email"`
+	Name              string     `gorm:"not null;default:''" json:"name"`
+	Currency          string     `gorm:"default:IDR" json:"currency"`
+	Locale            string     `gorm:"default:id-ID" json:"locale"`
+	OpeningBalance    int64      `gorm:"default:0" json:"openingBalance"`
+	AccountType       string     `gorm:"not null;default:registered" json:"-"`
+	DemoExpiresAt     *time.Time `json:"-"`
+	DemoIdleExpiresAt *time.Time `json:"-"`
+	DemoRevokedAt     *time.Time `json:"-"`
 }
 type Category struct {
 	ID       string  `gorm:"type:uuid;primaryKey" json:"id"`
@@ -54,6 +58,9 @@ type Transaction struct {
 
 func main() {
 	if os.Getenv("APP_ENV") == "production" {
+		if _, err := uuid.Parse(strings.TrimSpace(os.Getenv("LEGACY_SHARED_DEMO_USER_ID"))); err != nil {
+			log.Fatal("production requires the verified UUID of the legacy shared demo account for exact retirement")
+		}
 		if !strings.HasPrefix(env("WEB_ORIGIN", ""), "https://") || env("COOKIE_SECURE", "") != "true" {
 			log.Fatal("production requires an HTTPS WEB_ORIGIN and COOKIE_SECURE=true")
 		}
@@ -72,12 +79,30 @@ func main() {
 	if err := runMigrations(dsn); err != nil {
 		log.Fatal("database migration failed")
 	}
-	if err := seedDemoAccount(db, os.Getenv("DEMO_ACCOUNT_EMAIL"), os.Getenv("DEMO_ACCOUNT_PASSWORD")); err != nil {
-		log.Fatal("demo account provisioning failed")
+	if os.Getenv("APP_ENV") == "production" {
+		if err := retireLegacyDemoAccount(db, strings.TrimSpace(os.Getenv("LEGACY_SHARED_DEMO_USER_ID"))); err != nil {
+			log.Fatal("legacy shared demo retirement failed")
+		}
+	}
+	limits, err := readDemoLimits()
+	if err != nil {
+		log.Fatal("demo limits configuration is invalid")
+	}
+	if err := configureDemoLimits(db, limits); err != nil {
+		log.Fatal("demo limits could not be configured")
+	}
+	if !demoEnabled() {
+		if err := revokeAllDemoSessions(db); err != nil {
+			log.Fatal("demo access disablement failed")
+		}
+	}
+	if err := cleanupExpiredDemos(db, time.Now().UTC()); err != nil {
+		slog.Error("background operation failed", "operation", "demo_retention_cleanup")
 	}
 
 	startTransactionPurge(db)
 	startAccountPurge(db)
+	startDemoCleanup(db)
 
 	// Request URLs can contain financial search terms; avoid access logs.
 	r := gin.New()
@@ -102,7 +127,7 @@ func main() {
 
 	webOrigin := env("WEB_ORIGIN", "http://localhost:3000")
 	secureCookies := env("COOKIE_SECURE", fmt.Sprintf("%t", strings.HasPrefix(webOrigin, "https://"))) == "true"
-	registerAuthRoutes(r, db, webOrigin, secureCookies, publicRegistrationEnabled())
+	registerAuthRoutes(r, db, webOrigin, secureCookies, publicRegistrationEnabled(), limits)
 	registerProfileRoutes(r, db, webOrigin)
 	if err := r.Run(":" + env("PORT", "8080")); err != nil {
 		log.Fatal(err)
