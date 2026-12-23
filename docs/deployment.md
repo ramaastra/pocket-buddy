@@ -14,7 +14,7 @@ Gemini free-tier eligibility and model access depend on region, account, model, 
 
 ```text
 Browser
-  └─ https://<worker>.workers.dev (Next.js via OpenNext)
+  └─ https://pocketbuddy.ramaastra.workers.dev (Next.js via OpenNext)
        └─ /api/* rewrite over HTTPS
             └─ https://<render-service>.onrender.com (Go/Gin)
                  ├─ Neon PostgreSQL (TLS required)
@@ -22,7 +22,7 @@ Browser
                  └─ Gemini API (optional receipt drafts)
 ```
 
-The browser uses relative `/api` requests in production. Cloudflare rewrites those requests to Render, so the browser sees same-origin responses and host-only `Secure`, `HttpOnly`, `SameSite=Strict` session cookies. Set `WEB_ORIGIN` to the exact Worker URL, including scheme and without a trailing slash. Do not set `NEXT_PUBLIC_API_URL` in the production build. The Render URL remains directly reachable; origin and CSRF checks protect cookie-authenticated writes, while credentials and tokens remain server-side.
+The browser uses relative `/api` requests in production. Cloudflare rewrites those requests to Render, so the browser sees same-origin responses and host-only `Secure`, `HttpOnly`, `SameSite=Strict` session cookies. Set `WEB_ORIGIN=https://pocketbuddy.ramaastra.workers.dev` in Render. Do not set `NEXT_PUBLIC_API_URL` in the production build. The Render URL remains directly reachable; origin and CSRF checks protect cookie-authenticated writes, while credentials and tokens remain server-side.
 
 ## 1. Create Neon first
 
@@ -40,7 +40,7 @@ The browser uses relative `/api` requests in production. Cloudflare rewrites tho
    - `PORT=8080`
    - `COOKIE_SECURE=true`
    - `DATABASE_URL=<Neon pooled URL with sslmode=require>`
-   - `WEB_ORIGIN=https://<worker-name>.<account-subdomain>.workers.dev`
+   - `WEB_ORIGIN=https://pocketbuddy.ramaastra.workers.dev`
    - `MAIL_PROVIDER=brevo` (the Blueprint default)
    - `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, and `BREVO_SENDER_NAME` from the Brevo setup below
    - `DEMO_ACCOUNT_EMAIL` and `DEMO_ACCOUNT_PASSWORD` (unique synthetic account credentials)
@@ -68,12 +68,18 @@ The Gmail API integration remains available for operators who have a production-
 
 1. The exact OpenNext and Wrangler versions are recorded in `apps/web/package.json` and the root lockfile. From the repository root run `npm ci`.
 2. From `apps/web`, build with `API_ORIGIN=https://<render-service>.onrender.com npm run cf:build`. Preview with `npm run cf:preview`; deploy with `npm run cf:deploy` after `npx wrangler login`.
-3. In Cloudflare Workers set the Worker name to `pocket-buddy-web`. The checked-in `wrangler.jsonc` enables `nodejs_compat` and serves `.open-next/assets` from the Worker.
+3. In Cloudflare Workers set the Worker name to `pocketbuddy`. The checked-in `wrangler.jsonc` enables `nodejs_compat`, serves `.open-next/assets` from the Worker, and enables the `workers.dev` route. The intended production origin is `https://pocketbuddy.ramaastra.workers.dev`.
 4. The build-time variable `API_ORIGIN` must be the Render service origin. It is a public address, not a secret. Do not provide a `NEXT_PUBLIC_API_URL` value. Set `XDG_CONFIG_HOME=/tmp` in restricted CI/dev environments where Wrangler cannot write its normal user config directory.
-5. Copy the generated `workers.dev` URL, set Render `WEB_ORIGIN` to that exact origin, then redeploy Render. Verify the Worker URL stays on the same host through sign-in, logout, verification, and password reset.
+5. Confirm the generated Worker URL is `https://pocketbuddy.ramaastra.workers.dev`, set Render `WEB_ORIGIN` to that exact origin, then redeploy Render. Verify the Worker URL stays on the same host through sign-in, logout, verification, and password reset.
 6. Disable preview deployments or ensure each preview has a separately configured API origin and is not connected to production data. Do not expose production credentials to preview builds.
 
-The frontend is not configured for static export: it uses a dynamic catch-all route and Next client navigation. OpenNext on Workers is the selected runtime. Cloudflare Pages static export would not safely support the app's unbounded detail routes and client navigation behavior.
+### Cloudflare Pages evaluation
+
+Cloudflare Pages can host a static Next.js export at a free `*.pages.dev` address, connect to GitHub for automatic deployments, and run Pages Functions on selected paths. A Pages Function could proxy `/api/*` to Render while preserving the browser's same-origin requests, forwarded cookies, and CSRF headers; the function must be scoped to `/api/*` in `_routes.json` so static requests remain outside the Functions invocation quota. ([Cloudflare Pages Next.js static deployment](https://developers.cloudflare.com/pages/framework-guides/nextjs/deploy-a-static-nextjs-site/), [Pages Function routing](https://developers.cloudflare.com/pages/functions/routing/))
+
+The current frontend cannot use that static-export path without a routing refactor. `apps/web/app/[[...slug]]/page.tsx` is an optional dynamic catch-all with no `generateStaticParams`; the application uses runtime IDs in transaction, budget, recurring-schedule, and category detail URLs, and navigates with Next's App Router. Next static export does not support dynamic routes without `generateStaticParams`, and it does not support Next rewrites. Pages Functions do not change those Next build-time constraints. A generic static-host fallback may make direct HTML requests appear to work, but it cannot be relied on to return the route-specific Next App Router payloads needed for client navigation. That would risk breaking direct detail links and in-app navigation as account data changes. ([Next.js static export limitations](https://nextjs.org/docs/app/guides/static-exports#unsupported-features))
+
+OpenNext on Cloudflare Workers remains the selected runtime and the Pages alternative is not enabled. The existing Worker handles the unbounded Next routes and the `/api/*` rewrite on one origin. Cloudflare's current OpenNext guide lists App Router and SSR support, while recommending vinext for new applications; the checked-in and validated OpenNext setup is retained as the deployment fallback. ([Cloudflare OpenNext adapter](https://developers.cloudflare.com/workers/framework-guides/web-apps/opennext/))
 
 ## Environment variable reference
 
@@ -82,7 +88,7 @@ The frontend is not configured for static export: it uses a dynamic catch-all ro
 | `APP_ENV` | Production | Set `production` to enforce secure deployment checks. |
 | `PORT` | Render | HTTP listen port; Render supplies this. |
 | `DATABASE_URL` | Yes | Neon PostgreSQL URL, TLS required. API only. |
-| `WEB_ORIGIN` | Yes | Exact public Worker origin; used for strict origin validation and email links. |
+| `WEB_ORIGIN` | Yes | Set to `https://pocketbuddy.ramaastra.workers.dev`; used for strict origin validation and email links. |
 | `COOKIE_SECURE` | Yes | Must be literal `true` in production. |
 | `MAIL_PROVIDER` | Yes | `brevo` (Blueprint default) or `gmail_api` in production; `mailpit` locally. |
 | `BREVO_API_KEY` | Brevo | Backend-only Brevo v3 API key. |
@@ -114,8 +120,8 @@ Never put server variables in `NEXT_PUBLIC_*`, commit real values, or print secr
 
 1. Create free accounts/projects in Neon, Render, Cloudflare, and Google Cloud. Do not add a paid plan, billing method, custom domain, or unrelated database. Choose a new empty Neon database and copy its pooled TLS URL.
 2. Activate Brevo transactional email, register/verify the sender, create its API key, and confirm free-tier allowance. If activation or real delivery fails, do not open the app to public registration: new users cannot finish email verification without working mail. Gmail OAuth can be used instead if its production requirements are met.
-3. In Cloudflare, enable the `workers.dev` subdomain and determine the Worker URL for the configured name `pocket-buddy-web`. In Render, create a Blueprint from `render.yaml`; enter the Neon URL, that exact Worker origin, Brevo API key and verified sender email, and unique synthetic demo credentials. Keep the optional Gemini key empty unless its privacy and terms have been reviewed. Deploy and verify the API health path.
-4. In the web project, run `API_ORIGIN=https://<actual-render-service>.onrender.com npm run cf:build`, then `npm run cf:deploy` after `npx wrangler login`. Do not set `NEXT_PUBLIC_API_URL`. Open the generated Worker URL and confirm its origin matches Render `WEB_ORIGIN`; if it differs, update Render and redeploy.
+3. In Cloudflare, use the `ramaastra` `workers.dev` subdomain. The configured Worker name is `pocketbuddy` and the intended origin is `https://pocketbuddy.ramaastra.workers.dev`. In Render, create a Blueprint from `render.yaml`; enter the Neon URL, set `WEB_ORIGIN` to that exact Worker origin, and add the Brevo API key, verified sender email, and unique synthetic demo credentials. Keep the optional Gemini key empty unless its privacy and terms have been reviewed. Deploy and verify the API health path.
+4. In the web project, run `API_ORIGIN=https://<actual-render-service>.onrender.com npm run cf:build`, then `npm run cf:deploy` after `npx wrangler login`. Do not set `NEXT_PUBLIC_API_URL`. Open `https://pocketbuddy.ramaastra.workers.dev` and confirm its origin matches Render `WEB_ORIGIN`.
 5. Run the smoke tests below using controlled accounts and synthetic data. Verify mail links use the Worker origin, cookies are secure, account isolation holds, and the shared demo stays read-only. Check usage limits and set provider usage alerts where available.
 6. Announce availability only as a limited pilot with cold starts and no SLA. Do not invite real financial data into the shared demo or enable free-tier Gemini receipt uploads for real receipts. Export and verify a recovery copy before relying on user data.
 
@@ -125,7 +131,7 @@ The API applies embedded forward migrations at startup using `golang-migrate`. A
 
 ## Smoke tests
 
-1. Open `https://<worker>.workers.dev/api/health`; confirm JSON status `ok`.
+1. Open `https://pocketbuddy.ramaastra.workers.dev/api/health`; confirm JSON status `ok`.
 2. Register a new controlled email; verify the request is generic and the message arrives with the correct Worker-origin link.
 3. Complete verification, sign in, reload, and check the session remains active. In browser devtools confirm session cookie is `Secure`, `HttpOnly`, `SameSite=Strict`, host-only; CSRF cookie is `Secure`, non-HttpOnly, and same-site.
 4. Create, edit, and delete a synthetic transaction; confirm another account cannot access it. Export a CSV and verify totals.

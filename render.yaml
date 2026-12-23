@@ -16,6 +16,7 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: WEB_ORIGIN
+        # Production frontend origin: https://pocketbuddy.ramaastra.workers.dev
         sync: false
       - key: MAIL_PROVIDER
         value: brevo
