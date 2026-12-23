@@ -52,8 +52,9 @@ type authContext struct {
 	CSRF   string
 }
 
-func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies bool) {
-	r.POST("/api/auth/register", requireOrigin(origin), authRateLimit(), registerAccount(db, origin))
+func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies bool, registrationEnabled bool) {
+	r.GET("/api/auth/config", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"publicRegistrationEnabled": registrationEnabled}) })
+	r.POST("/api/auth/register", requireOrigin(origin), authRateLimit(), registerAccountWhenEnabled(db, origin, registrationEnabled))
 	r.POST("/api/auth/login", requireOrigin(origin), authRateLimit(), login(db, secureCookies, origin))
 	r.POST("/api/auth/verification/request", requireOrigin(origin), authRateLimit(), requestAuthToken(db, "verify", origin))
 	r.POST("/api/auth/verification/check", requireOrigin(origin), authLinkRateLimit(), checkAuthToken(db, "verify"))
@@ -77,6 +78,15 @@ func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies
 	registerCategoryRoutes(auth, db, origin)
 	registerBudgetRoutes(auth, db, origin)
 	registerRecurringRoutes(auth, db, origin)
+}
+
+func registerAccountWhenEnabled(db *gorm.DB, origin string, enabled bool) gin.HandlerFunc {
+	if !enabled {
+		return func(c *gin.Context) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "New account registration is temporarily unavailable"})
+		}
+	}
+	return registerAccount(db, origin)
 }
 
 // Pending accounts cannot authenticate; their password is chosen only after email verification.

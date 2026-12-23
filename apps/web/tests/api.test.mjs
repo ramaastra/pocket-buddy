@@ -27,3 +27,20 @@ test('preserves structured errors for invalid links', async () => {
   globalThis.fetch = async () => Response.json({ error: 'Link is invalid or expired', code: 'invalid_link' }, { status: 400 });
   await assert.rejects(apiRequest('/auth/verification/check', { token: 'synthetic' }), error => error instanceof ApiError && error.status === 400 && error.code === 'invalid_link');
 });
+
+test('production auth requests stay same-origin and carry cookies and CSRF headers', async () => {
+  const oldNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  let captured;
+  globalThis.fetch = async (url, options) => { captured = { url, options }; return new Response(null, { status: 204 }); };
+  try {
+    const { apiRequest: productionApiRequest } = await import(`../app/api.ts?production=${Date.now()}`);
+    await productionApiRequest('/auth/logout', {}, 'synthetic-csrf');
+    assert.equal(captured.url, '/api/auth/logout');
+    assert.equal(captured.options.credentials, 'include');
+    assert.equal(captured.options.headers['X-CSRF-Token'], 'synthetic-csrf');
+  } finally {
+    if (oldNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = oldNodeEnv;
+  }
+});

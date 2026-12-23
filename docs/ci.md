@@ -47,6 +47,8 @@ cd ..
 
 The Go integration suite applies migrations to the disposable test database and covers auth links, account deletion, category and transaction ownership, budgets, recurring transactions, demo write protection, and other database-backed behavior. `TestAuthMailpitEndToEnd` sends only to a generated `example.test` address captured by local Mailpit. The mocked Brevo tests run in the ordinary Go suite and never send email.
 
+CI also runs `scripts/test-api-image.sh`. It builds the production API Dockerfile, creates a uniquely named database inside the existing disposable PostgreSQL service, starts the image against that database, then checks `/api/health` and `/api/live`. The script removes the temporary container, image, and database on exit. No production endpoint, credentials, or external service are used.
+
 ## Browser account-lifecycle test
 
 The browser script needs local Google Chrome/Chromium plus the local API, frontend, PostgreSQL, and Mailpit started under the same unique `COMPOSE_PROJECT_NAME` above. Keep this separate from any normal development stack.

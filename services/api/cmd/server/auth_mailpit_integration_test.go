@@ -98,7 +98,7 @@ func TestAuthMailpitEndToEnd(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Cleanup(func() { gin.SetMode(oldGinMode) })
 	router := gin.New()
-	registerAuthRoutes(router, db, authMailpitOrigin, false)
+	registerAuthRoutes(router, db, authMailpitOrigin, false, true)
 
 	testID, err := uuid.NewRandom()
 	if err != nil {
