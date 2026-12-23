@@ -62,6 +62,16 @@ class ProductionReleaseWorkflowTests(unittest.TestCase):
         blueprint = (WORKFLOW.parents[2] / "render.yaml").read_text()
         self.assertIn("autoDeployTrigger: off", blueprint)
 
+    def test_first_release_documentation_matches_render_root_filter_and_owner_config(self):
+        repository = WORKFLOW.parents[2]
+        blueprint = (repository / "render.yaml").read_text()
+        release_notes = (repository / "services/api/RELEASE_OPERATIONS.md").read_text()
+        self.assertIn("rootDir: services/api", blueprint)
+        self.assertIn("ENABLE_PRODUCTION_DEPLOYMENT=true", release_notes)
+        self.assertIn("PUBLIC_REGISTRATION_ENABLED=false", release_notes)
+        self.assertIn("Blueprint Auto Sync", release_notes)
+        self.assertIn("root-directory\nfilter", release_notes)
+
 
 if __name__ == "__main__":
     unittest.main()
