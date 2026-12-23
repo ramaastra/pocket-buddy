@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -29,10 +28,7 @@ func TestBudgetWindow(t *testing.T) {
 }
 
 func TestBudgetAPIIntegration(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
+	dsn := testDatabaseURL(t)
 	if err := runMigrations(dsn); err != nil {
 		t.Fatal(err)
 	}
