@@ -22,7 +22,7 @@ Browser
                  └─ Gemini API (optional receipt drafts)
 ```
 
-The browser uses relative `/api` requests in production. Cloudflare rewrites those requests to Render, so the browser sees same-origin responses and host-only `Secure`, `HttpOnly`, `SameSite=Strict` session cookies. Set `WEB_ORIGIN=https://pocketbuddy.ramaastra.workers.dev` in Render. Do not set `NEXT_PUBLIC_API_URL` in the production build. The Render URL remains directly reachable; origin and CSRF checks protect cookie-authenticated writes, while credentials and tokens remain server-side.
+The browser uses relative `/api` requests in production. Cloudflare rewrites those requests to Render, so the browser sees same-origin responses and host-only `Secure`, `HttpOnly`, `SameSite=Strict` session cookies. Set `WEB_ORIGIN=https://pocketbuddy.ramaastra.workers.dev` in Render. Do not set `NEXT_PUBLIC_API_URL` in the production build. The Render URL remains directly reachable; origin and CSRF checks protect cookie-authenticated writes, while credentials and tokens remain server-side. The API ignores client-supplied forwarding headers; Render proxy addresses may be shared by many visitors, so the existing process-local per-IP limits can produce false positives. `/api/live` is process liveness; `/api/health` does a two-second bounded PostgreSQL ping cached for five seconds and may wake suspended Neon compute.
 
 ## 1. Create Neon first
 
@@ -90,6 +90,7 @@ OpenNext on Cloudflare Workers remains the selected runtime and the Pages altern
 | `DATABASE_URL` | Yes | Neon PostgreSQL URL, TLS required. API only. |
 | `WEB_ORIGIN` | Yes | Set to `https://pocketbuddy.ramaastra.workers.dev`; used for strict origin validation and email links. |
 | `COOKIE_SECURE` | Yes | Must be literal `true` in production. |
+| `PUBLIC_REGISTRATION_ENABLED` | Yes | Set `false` for the pilot. Only `true` (case-insensitive) enables new public registration. Unset defaults off in production and on outside production. Login, verification, reset, and demo access remain available when off. Changes take effect after the API restarts. |
 | `MAIL_PROVIDER` | Yes | `brevo` (Blueprint default) or `gmail_api` in production; `mailpit` locally. |
 | `BREVO_API_KEY` | Brevo | Backend-only Brevo v3 API key. |
 | `BREVO_SENDER_EMAIL` | Brevo | Registered and verified Brevo sender email. |
@@ -119,7 +120,7 @@ Never put server variables in `NEXT_PUBLIC_*`, commit real values, or print secr
 ## Ordered deployment checklist
 
 1. Create free accounts/projects in Neon, Render, Cloudflare, and Google Cloud. Do not add a paid plan, billing method, custom domain, or unrelated database. Choose a new empty Neon database and copy its pooled TLS URL.
-2. Activate Brevo transactional email, register/verify the sender, create its API key, and confirm free-tier allowance. If activation or real delivery fails, do not open the app to public registration: new users cannot finish email verification without working mail. Gmail OAuth can be used instead if its production requirements are met.
+2. Activate Brevo transactional email, register/verify the sender, create its API key, and confirm free-tier allowance. Keep `PUBLIC_REGISTRATION_ENABLED=false` during the pilot. Enable it only after the owner validates real verification and password-reset email links using a controlled account. If delivery fails, leave registration disabled. Gmail OAuth can be used instead if its production requirements are met.
 3. In Cloudflare, use the `ramaastra` `workers.dev` subdomain. The configured Worker name is `pocketbuddy` and the intended origin is `https://pocketbuddy.ramaastra.workers.dev`. In Render, create a Blueprint from `render.yaml`; enter the Neon URL, set `WEB_ORIGIN` to that exact Worker origin, and add the Brevo API key, verified sender email, and unique synthetic demo credentials. Keep the optional Gemini key empty unless its privacy and terms have been reviewed. Deploy and verify the API health path.
 4. In the web project, run `API_ORIGIN=https://<actual-render-service>.onrender.com npm run cf:build`, then `npm run cf:deploy` after `npx wrangler login`. Do not set `NEXT_PUBLIC_API_URL`. Open `https://pocketbuddy.ramaastra.workers.dev` and confirm its origin matches Render `WEB_ORIGIN`.
 5. Run the smoke tests below using controlled accounts and synthetic data. Verify mail links use the Worker origin, cookies are secure, account isolation holds, and the shared demo stays read-only. Check usage limits and set provider usage alerts where available.
@@ -131,8 +132,8 @@ The API applies embedded forward migrations at startup using `golang-migrate`. A
 
 ## Smoke tests
 
-1. Open `https://pocketbuddy.ramaastra.workers.dev/api/health`; confirm JSON status `ok`.
-2. Register a new controlled email; verify the request is generic and the message arrives with the correct Worker-origin link.
+1. Open `https://pocketbuddy.ramaastra.workers.dev/api/health`; confirm status `ok` and a no-store response. `/api/live` checks only process liveness.
+2. Confirm `/api/auth/config` reports registration disabled and a direct registration request is rejected. Enable registration only after owner-approved live mail verification, then test a controlled email and Worker-origin link.
 3. Complete verification, sign in, reload, and check the session remains active. In browser devtools confirm session cookie is `Secure`, `HttpOnly`, `SameSite=Strict`, host-only; CSRF cookie is `Secure`, non-HttpOnly, and same-site.
 4. Create, edit, and delete a synthetic transaction; confirm another account cannot access it. Export a CSV and verify totals.
 5. Request password reset, use it once, verify old sessions are revoked, then verify a repeated token fails.

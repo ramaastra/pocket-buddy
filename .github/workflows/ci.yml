@@ -6,6 +6,7 @@ on:
       - "apps/web/**"
       - "services/api/**"
       - "scripts/test-auth-browser.*"
+      - "scripts/test-api-image.sh"
       - "docker-compose.yml"
       - "package.json"
       - "package-lock.json"
@@ -19,6 +20,7 @@ on:
       - "apps/web/**"
       - "services/api/**"
       - "scripts/test-auth-browser.*"
+      - "scripts/test-api-image.sh"
       - "docker-compose.yml"
       - "package.json"
       - "package-lock.json"
@@ -97,6 +99,9 @@ jobs:
       - name: Run Go unit and PostgreSQL integration tests
         working-directory: services/api
         run: go test -count=1 ./...
+
+      - name: Build and smoke test production API image
+        run: scripts/test-api-image.sh
 
       - name: Run go vet
         working-directory: services/api

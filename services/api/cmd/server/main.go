@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -84,20 +86,87 @@ func main() {
 	if err := r.SetTrustedProxies(nil); err != nil {
 		log.Fatalf("disable proxy header trust until trusted proxies are configured: %v", err)
 	}
+	r.Use(apiSecurityHeaders(os.Getenv("APP_ENV") == "production"))
 	corsConfig := cors.DefaultConfig()
 	corsConfig.AllowOrigins = []string{env("WEB_ORIGIN", "http://localhost:3000")}
 	corsConfig.AllowCredentials = true
 	corsConfig.AllowMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 	corsConfig.AllowHeaders = []string{"Origin", "Content-Type", "Accept", "X-CSRF-Token"}
 	r.Use(cors.New(corsConfig))
-	r.GET("/api/health", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "pocket-buddy-api"}) })
+	r.GET("/api/live", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "pocket-buddy-api"}) })
+	r.GET("/api/health", databaseReadiness(db))
 
 	webOrigin := env("WEB_ORIGIN", "http://localhost:3000")
 	secureCookies := env("COOKIE_SECURE", fmt.Sprintf("%t", strings.HasPrefix(webOrigin, "https://"))) == "true"
-	registerAuthRoutes(r, db, webOrigin, secureCookies)
+	registerAuthRoutes(r, db, webOrigin, secureCookies, publicRegistrationEnabled())
 	registerProfileRoutes(r, db, webOrigin)
 	if err := r.Run(":" + env("PORT", "8080")); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func publicRegistrationEnabled() bool {
+	value, configured := os.LookupEnv("PUBLIC_REGISTRATION_ENABLED")
+	if !configured || strings.TrimSpace(value) == "" {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV"))) {
+		case "", "development", "dev", "test":
+			return true
+		default:
+			return false
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(value), "true")
+}
+
+func databaseReadiness(db *gorm.DB) gin.HandlerFunc {
+	return databaseReadinessWithPing(func(ctx context.Context) error {
+		sqlDB, err := db.DB()
+		if err != nil {
+			return err
+		}
+		return sqlDB.PingContext(ctx)
+	})
+}
+
+func databaseReadinessWithPing(ping func(context.Context) error) gin.HandlerFunc {
+	var state struct {
+		sync.Mutex
+		checkedAt time.Time
+		ready     bool
+	}
+	return func(c *gin.Context) {
+		state.Lock()
+		if state.checkedAt.IsZero() || time.Since(state.checkedAt) >= 5*time.Second {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+			state.ready = ping(ctx) == nil
+			cancel()
+			state.checkedAt = time.Now()
+		}
+		ready := state.ready
+		state.Unlock()
+		if !ready {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "service": "pocket-buddy-api"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "pocket-buddy-api"})
+	}
+}
+
+func apiSecurityHeaders(production bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		header := c.Writer.Header()
+		header.Set("Cache-Control", "no-store")
+		header.Add("Vary", "Cookie")
+		header.Add("Vary", "Authorization")
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("Referrer-Policy", "no-referrer")
+		header.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		header.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		if production {
+			header.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		c.Next()
 	}
 }
 
