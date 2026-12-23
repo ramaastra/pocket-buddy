@@ -1,10 +1,10 @@
 # Production deployment guide
 
-This guide describes a $0 public pilot path without a purchased domain. It uses a Cloudflare Worker for the Next.js application, Render Free for the Go API, Neon Free for PostgreSQL, Google Gmail API for transactional mail, and Gemini only when the owner enables receipt extraction. This is not a high availability or regulated-finance hosting plan: Render explicitly says its Free service is for hobby/testing, it sleeps after 15 minutes and takes about a minute to wake, has 750 shared monthly instance hours, and loses local files on restart. Cloudflare Workers Free currently allows 100,000 requests/day with 10 ms CPU per invocation. Keep usage within each provider's current limits and do not promise an SLA. Check current terms before launch. ([Render Free](https://render.com/docs/free), [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/))
+This guide describes a $0 public pilot path without a purchased domain. It uses a Cloudflare Worker for the Next.js application, Render Free for the Go API, Neon Free for PostgreSQL, Brevo for transactional mail, and Gemini only when the owner enables receipt extraction. This is not a high availability or regulated-finance hosting plan: Render explicitly says its Free service is for hobby/testing, it sleeps after 15 minutes and takes about a minute to wake, has 750 shared monthly instance hours, and loses local files on restart. Cloudflare Workers Free currently allows 100,000 requests/day with 10 ms CPU per invocation. Keep usage within each provider's current limits and do not promise an SLA. Check current terms before launch. ([Render Free](https://render.com/docs/free), [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/))
 
 ## Readiness and limits
 
-The app is designed for a free-tier launch, but public account registration is not ready until the owner has a Gmail API OAuth grant that is allowed to remain active in production. Gmail API sends over HTTPS, so it works around Render's blocked SMTP ports. A Google OAuth consent screen left in Testing issues refresh tokens that expire after seven days. Gmail API's `gmail.send` scope is sensitive and an external production app can require Google verification. Do not launch registration unless the OAuth app is published/approved and a real verification and reset email has been received. No email provider can provide reliable public delivery from a new unverified Gmail sender on demand. A verified custom domain and SPF/DKIM improve deliverability but are not in this $0 plan.
+The Render Blueprint selects Brevo's HTTPS API by default; Gmail API remains an alternative, and Mailpit remains local-only. Brevo's current help says unverified or free-domain senders may be temporarily replaced with a Brevo-managed sender domain. This avoids buying a domain for the pilot, but the visible sender may be unfamiliar and this is a stopgap, not a deliverability guarantee. Brevo's send endpoint requires a registered, verified sender. The account must be activated and the owner must test real verification and reset emails before public registration. ([Brevo sender replacement](https://help.brevo.com/hc/en-us/articles/14925263522578), [transactional API](https://developers.brevo.com/reference/send-transac-email))
 
 Render Free services sleep after 15 idle minutes, share 750 monthly instance hours, and use ephemeral local storage. First requests after idle take about a minute. Neon Free can suspend inactive compute. The database is the only persistent store. Rate limits and cleanup timers are in process and reset on restart; multiple instances, the free instance's restart behavior, or a cold start mean those limits are best effort rather than distributed enforcement. Render Free blocks outbound SMTP ports 25, 465, and 587; mail must use HTTPS. These limits make this suitable only as a small public pilot where users accept downtime and no service guarantee.
 
@@ -18,7 +18,7 @@ Browser
        └─ /api/* rewrite over HTTPS
             └─ https://<render-service>.onrender.com (Go/Gin)
                  ├─ Neon PostgreSQL (TLS required)
-                 ├─ Gmail API (optional registration/reset mail)
+                 ├─ Brevo or Gmail API (registration/reset mail)
                  └─ Gemini API (optional receipt drafts)
 ```
 
@@ -41,8 +41,8 @@ The browser uses relative `/api` requests in production. Cloudflare rewrites tho
    - `COOKIE_SECURE=true`
    - `DATABASE_URL=<Neon pooled URL with sslmode=require>`
    - `WEB_ORIGIN=https://<worker-name>.<account-subdomain>.workers.dev`
-   - `MAIL_PROVIDER=gmail_api`
-   - `GMAIL_SENDER_EMAIL`, `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, and `GMAIL_REFRESH_TOKEN` from the email setup below
+   - `MAIL_PROVIDER=brevo` (the Blueprint default)
+   - `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, and `BREVO_SENDER_NAME` from the Brevo setup below
    - `DEMO_ACCOUNT_EMAIL` and `DEMO_ACCOUNT_PASSWORD` (unique synthetic account credentials)
    - Optional `GEMINI_API_KEY` and `GEMINI_MODEL` only after deciding the privacy/terms trade-off
 3. Generate a strong random demo password. The demo is shared and intentionally available to every visitor; its email/password are public in the sign-in UI. Use no personal or imported records. If the account already exists, startup does not reset its password or data.
@@ -50,18 +50,19 @@ The browser uses relative `/api` requests in production. Cloudflare rewrites tho
 
 The Docker image builds the API and runs it directly. Render's `PORT` is read by the server. Startup runs migrations and seeds only a previously absent demo account. Account/transaction purge loops run while the instance is awake and run once at startup; expired rows can therefore remain until the next start after a long sleep.
 
-## 3. Set up transactional email (Gmail API)
+## 3. Set up transactional email (Brevo)
 
-Gmail API is a free HTTPS route for a personal Gmail mailbox and avoids SMTP egress restrictions. It is appropriate for a small initial volume, not a high-volume or deliverability-guaranteed sender.
+Brevo's API uses HTTPS and avoids Render's blocked SMTP egress. Its published free plan currently provides 300 email sends/day with no credit card required. After that, Brevo may hold up to 1,000 transactional emails in its own retry queue; any email delivered after its one-hour token expiry has an unusable link and must be re-requested. Confirm current account limits and activation status in the dashboard. ([Brevo free-plan limits](https://help.brevo.com/hc/en-us/articles/208580669-FAQs-What-are-the-limits-of-the-Free-plan))
 
-1. In Google Cloud Console create a project, enable Gmail API, and configure the OAuth consent screen as an External app. Add the public app name, support email, privacy policy, and authorized domains/branding the form requires.
-2. Create OAuth credentials for a Web application. For the one-time grant, add `https://developers.google.com/oauthplayground` as an authorized redirect URI. Restrict use to the one Gmail mailbox you intend to send from.
-3. Open [Google OAuth 2.0 Playground](https://developers.google.com/oauthplayground), open its settings, select **Use your own OAuth credentials**, and enter that Web client ID and secret. In Step 1 request only `https://www.googleapis.com/auth/gmail.send`, authorize as the sender mailbox, then exchange the code in Step 2. Copy the refresh token directly into Render's secret field; never save it in the repository or paste it into chat. Keep the OAuth client ID/secret and refresh token in Render environment secrets.
-4. Set `GMAIL_SENDER_EMAIL` to that exact mailbox address. The Go service refreshes the short-lived access token and submits plain-text verification/reset mail using Gmail's HTTPS API. It does not use SMTP.
-5. Check Google's current verification requirements. `gmail.send` is a sensitive scope; public use may require OAuth verification. A consent screen left in Testing issues refresh tokens that expire after seven days, so that is not a production configuration. If verification/publishing is unavailable without a custom domain or other owner requirements, email is a launch blocker: keep registration/reset disabled or do not publicly launch. Do not silently use a temporary/testing token. ([Gmail send API scope](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/send), [OAuth token lifetime](https://developers.google.com/identity/protocols/oauth2))
-6. Test one real verification and reset message using an account you control. Check spam placement and link origin. Revoke the OAuth grant immediately if compromised.
+1. Create/activate a Brevo account and enable transactional email. Confirm the account's sending allowance and sender status in its dashboard; the free tier does not guarantee account activation.
+2. Add a sender in Brevo and complete its verification. Set `BREVO_SENDER_EMAIL` to the verified address and `BREVO_SENDER_NAME=Pocket Buddy`. A free mailbox or unauthenticated domain may be rewritten to a Brevo-managed sender domain; the app does not require or assume a custom domain.
+3. Create a dedicated API v3 key with only the access needed to send transactional email. Put it in Render as `BREVO_API_KEY`; never add it to the repository, browser variables, or chat. The server posts JSON to `https://api.brevo.com/v3/smtp/email` with the `api-key` header and sends plain-text verification/reset links.
+4. The request sets `contactPixelTrackingConsent=false`. Brevo does not expose a per-message click-tracking switch in the send API. In Brevo, enable anonymous tracking for transactional email at **Settings → Automations → Transactional emails → Tracking**; this anonymizes logged open/click events but does not prevent link redirect tracking. Verify actual link behavior and sender replacement in the received message. ([API request and tracking fields](https://developers.brevo.com/reference/send-transac-email), [anonymous transactional tracking](https://help.brevo.com/hc/en-us/articles/11643306229906-Can-I-anonymize-the-tracking-of-opens-and-clicks-for-my-emails))
+5. Send one real verification and one reset email to accounts controlled by the owner. Check delivery, spam placement, displayed sender, link origin, and that each link expires after one hour. Do not claim live delivery until this test passes. Brevo errors and quota exhaustion are returned internally without logging message bodies, provider response bodies, or API keys. The app does not automatically retry sends because a timed-out request may already have been accepted; users can request another email after the per-account one-minute cooldown. Token confirmation checks expiry in the database, so a delayed email cannot extend token validity.
 
-Mailpit remains the local default (`MAIL_PROVIDER=mailpit`). The production service rejects startup unless `MAIL_PROVIDER=gmail_api`.
+### Gmail API alternative
+
+The Gmail API integration remains available for operators who have a production-usable OAuth grant. Set `MAIL_PROVIDER=gmail_api` and add `GMAIL_SENDER_EMAIL`, `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, and `GMAIL_REFRESH_TOKEN` to Render's environment. Its HTTPS API avoids SMTP egress restrictions. Google consent-screen Testing refresh tokens expire after seven days, and public use of `gmail.send` may require verification. See the [Gmail setup details in Google docs](https://developers.google.com/identity/protocols/oauth2). Production startup validates either Gmail or Brevo configuration and rejects Mailpit.
 
 ## 4. Configure Cloudflare
 
@@ -83,7 +84,10 @@ The frontend is not configured for static export: it uses a dynamic catch-all ro
 | `DATABASE_URL` | Yes | Neon PostgreSQL URL, TLS required. API only. |
 | `WEB_ORIGIN` | Yes | Exact public Worker origin; used for strict origin validation and email links. |
 | `COOKIE_SECURE` | Yes | Must be literal `true` in production. |
-| `MAIL_PROVIDER` | Yes | `gmail_api` in production, `mailpit` locally. |
+| `MAIL_PROVIDER` | Yes | `brevo` (Blueprint default) or `gmail_api` in production; `mailpit` locally. |
+| `BREVO_API_KEY` | Brevo | Backend-only Brevo v3 API key. |
+| `BREVO_SENDER_EMAIL` | Brevo | Registered and verified Brevo sender email. |
+| `BREVO_SENDER_NAME` | Brevo | Visible sender name; defaults to `Pocket Buddy`. |
 | `GMAIL_SENDER_EMAIL` | Email enabled | Authorized sender Gmail address. |
 | `GMAIL_CLIENT_ID` | Email enabled | OAuth client ID. Secret-store value. |
 | `GMAIL_CLIENT_SECRET` | Email enabled | OAuth client secret. Secret-store value. |
@@ -109,8 +113,8 @@ Never put server variables in `NEXT_PUBLIC_*`, commit real values, or print secr
 ## Ordered deployment checklist
 
 1. Create free accounts/projects in Neon, Render, Cloudflare, and Google Cloud. Do not add a paid plan, billing method, custom domain, or unrelated database. Choose a new empty Neon database and copy its pooled TLS URL.
-2. Complete Gmail OAuth consent/publishing and a sender mailbox grant using the setup above. If Google has not approved production use, do not open the app to public registration: there is no registration-disable feature flag yet, and new users cannot finish verification without working mail.
-3. In Cloudflare, enable the `workers.dev` subdomain and determine the Worker URL for the configured name `pocket-buddy-web`. In Render, create a Blueprint from `render.yaml`; enter the Neon URL, that exact Worker origin, Gmail values, and unique synthetic demo credentials. Keep the optional Gemini key empty unless its privacy and terms have been reviewed. Deploy and verify the API health path.
+2. Activate Brevo transactional email, register/verify the sender, create its API key, and confirm free-tier allowance. If activation or real delivery fails, do not open the app to public registration: new users cannot finish email verification without working mail. Gmail OAuth can be used instead if its production requirements are met.
+3. In Cloudflare, enable the `workers.dev` subdomain and determine the Worker URL for the configured name `pocket-buddy-web`. In Render, create a Blueprint from `render.yaml`; enter the Neon URL, that exact Worker origin, Brevo API key and verified sender email, and unique synthetic demo credentials. Keep the optional Gemini key empty unless its privacy and terms have been reviewed. Deploy and verify the API health path.
 4. In the web project, run `API_ORIGIN=https://<actual-render-service>.onrender.com npm run cf:build`, then `npm run cf:deploy` after `npx wrangler login`. Do not set `NEXT_PUBLIC_API_URL`. Open the generated Worker URL and confirm its origin matches Render `WEB_ORIGIN`; if it differs, update Render and redeploy.
 5. Run the smoke tests below using controlled accounts and synthetic data. Verify mail links use the Worker origin, cookies are secure, account isolation holds, and the shared demo stays read-only. Check usage limits and set provider usage alerts where available.
 6. Announce availability only as a limited pilot with cold starts and no SLA. Do not invite real financial data into the shared demo or enable free-tier Gemini receipt uploads for real receipts. Export and verify a recovery copy before relying on user data.

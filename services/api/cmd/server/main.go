@@ -56,8 +56,8 @@ func main() {
 		if !strings.Contains(env("DATABASE_URL", ""), "sslmode=require") && !strings.Contains(env("DATABASE_URL", ""), "sslmode=verify-full") {
 			log.Fatal("production DATABASE_URL must require TLS")
 		}
-		if env("MAIL_PROVIDER", "") != "gmail_api" {
-			log.Fatal("production requires MAIL_PROVIDER=gmail_api; Mailpit is local only")
+		if err := validateProductionMailConfig(); err != nil {
+			log.Fatal(err)
 		}
 	}
 	dsn := env("DATABASE_URL", "postgres://pocket_buddy:local_dev_only@localhost:5432/pocket_buddy?sslmode=disable")

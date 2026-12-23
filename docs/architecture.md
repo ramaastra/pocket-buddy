@@ -7,7 +7,7 @@
 - API: Go with Gin, JSON REST (`services/api`). Business rules and authentication belong here.
 - Database: PostgreSQL. GORM handles routine persistence; schema changes use explicit versioned SQL migrations via `golang-migrate`.
 - Local orchestration: Docker Compose.
-- Local email testing: Mailpit captures verification and password-reset emails without delivering them externally. Production mail uses Gmail API over HTTPS when configured; see [deployment](deployment.md) for OAuth setup and launch limits.
+- Local email testing: Mailpit captures verification and password-reset emails without delivering them externally. Production mail supports Brevo and Gmail API over HTTPS; the Render Blueprint selects Brevo. See [deployment](deployment.md) for provider setup and launch limits.
 - AI extraction: Gemini API called server-side from Go. Keep provider-specific request/response handling behind an interface.
 
 ## Service boundaries

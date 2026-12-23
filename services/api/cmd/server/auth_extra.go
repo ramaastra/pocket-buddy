@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/mail"
@@ -22,10 +23,16 @@ import (
 )
 
 func sendAuthMail(email, purpose, token, origin string) error {
-	if env("MAIL_PROVIDER", "mailpit") == "gmail_api" {
+	switch env("MAIL_PROVIDER", "mailpit") {
+	case "mailpit":
+		return sendLocalAuthMail(email, purpose, token, origin)
+	case "gmail_api":
 		return sendGmailAuthMail(email, purpose, token, origin)
+	case "brevo":
+		return sendBrevoAuthMail(email, purpose, token, origin)
+	default:
+		return errors.New("unsupported mail provider")
 	}
-	return sendLocalAuthMail(email, purpose, token, origin)
 }
 
 // Local mail is deliberately restricted to Mailpit or loopback.
@@ -164,7 +171,7 @@ func validateAuthMail(email, purpose, token, origin string) error {
 	return nil
 }
 
-const verificationEmailCooldown = time.Minute
+const authEmailCooldown = time.Minute
 
 var authMailSender = sendAuthMail
 
@@ -192,14 +199,12 @@ func issueAuthToken(db *gorm.DB, userID, email, purpose, origin string) error {
 		if user.ID == "" || (purpose == "verify" && user.EmailVerifiedAt != nil) || (purpose == "reset" && user.EmailVerifiedAt == nil) {
 			return nil
 		}
-		if purpose == "verify" {
-			var recent int64
-			if err := tx.Table("auth_tokens").Where("user_id = ? AND purpose = ? AND created_at > ?", userID, purpose, time.Now().UTC().Add(-verificationEmailCooldown)).Count(&recent).Error; err != nil {
-				return err
-			}
-			if recent > 0 {
-				return nil
-			}
+		var recent int64
+		if err := tx.Table("auth_tokens").Where("user_id = ? AND purpose = ? AND created_at > ?", userID, purpose, time.Now().UTC().Add(-authEmailCooldown)).Count(&recent).Error; err != nil {
+			return err
+		}
+		if recent > 0 {
+			return nil
 		}
 		if err := tx.Exec("DELETE FROM auth_tokens WHERE user_id = ? AND purpose = ?", userID, purpose).Error; err != nil {
 			return err
@@ -215,14 +220,27 @@ func issueAuthToken(db *gorm.DB, userID, email, purpose, origin string) error {
 	}
 	if issued {
 		sender := authMailSender
+		provider := safeMailProviderName(env("MAIL_PROVIDER", "mailpit"))
 		go func() {
+			// Keep the token valid after an ambiguous provider failure: the provider
+			// may have accepted the message before the connection timed out. The
+			// account cooldown allows a safe resend and expiry still bounds its life.
 			if sender(email, purpose, raw, origin) != nil {
-				// The failed token must not hold the resend cooldown.
-				_ = db.Exec("DELETE FROM auth_tokens WHERE user_id = ? AND purpose = ? AND token_hash = ?", userID, purpose, secretHash(raw)).Error
+				// Log only a fixed provider label; errors can contain recipient data.
+				log.Printf("auth mail delivery failed (provider=%s)", provider)
 			}
 		}()
 	}
 	return nil
+}
+
+func safeMailProviderName(provider string) string {
+	switch provider {
+	case "mailpit", "gmail_api", "brevo":
+		return provider
+	default:
+		return "unknown"
+	}
 }
 
 func requestAuthToken(db *gorm.DB, purpose, origin string) gin.HandlerFunc {

@@ -18,15 +18,13 @@ services:
       - key: WEB_ORIGIN
         sync: false
       - key: MAIL_PROVIDER
-        value: gmail_api
-      - key: GMAIL_SENDER_EMAIL
+        value: brevo
+      - key: BREVO_API_KEY
         sync: false
-      - key: GMAIL_CLIENT_ID
+      - key: BREVO_SENDER_EMAIL
         sync: false
-      - key: GMAIL_CLIENT_SECRET
-        sync: false
-      - key: GMAIL_REFRESH_TOKEN
-        sync: false
+      - key: BREVO_SENDER_NAME
+        value: Pocket Buddy
       - key: DEMO_ACCOUNT_EMAIL
         sync: false
       - key: DEMO_ACCOUNT_PASSWORD

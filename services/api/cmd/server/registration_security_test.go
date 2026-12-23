@@ -32,7 +32,8 @@ func TestRegistrationRequiresOwnerChosenPassword(t *testing.T) {
 	}
 	defer tx.Rollback()
 	authMailSender = func(string, string, string, string) error { return nil }
-	t.Cleanup(func() { authMailSender = sendLocalAuthMail })
+	t.Cleanup(func() { authMailSender = sendAuthMail })
+	t.Setenv("MAIL_PROVIDER", "mailpit")
 	t.Setenv("MAILPIT_HOST", "example.com")
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -287,6 +288,7 @@ func TestConcurrentVerificationEmailRequestsAreLimited(t *testing.T) {
 	}
 	pool, _ := db.DB()
 	defer pool.Close()
+	t.Setenv("MAIL_PROVIDER", "mailpit")
 	t.Setenv("MAILPIT_HOST", "example.com")
 	id := uuid.NewString()
 	email := id + "@example.test"
@@ -310,15 +312,26 @@ func TestConcurrentVerificationEmailRequestsAreLimited(t *testing.T) {
 		if err := db.Table("auth_tokens").Where("user_id=? AND purpose='verify'", id).Count(&count).Error; err != nil {
 			t.Fatal(err)
 		}
-		if count == 0 {
+		if count == 1 {
 			break
+		}
+		if count > 1 {
+			t.Fatalf("concurrent requests created %d auth tokens", count)
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("failed delivery left %d verification tokens", count)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	var before struct{ TokenHash string }
+	if err := db.Table("auth_tokens").Select("token_hash").Where("user_id=? AND purpose='verify'", id).Take(&before).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := issueAuthToken(db, id, email, "verify", "http://test"); err != nil {
 		t.Fatal(err)
+	}
+	var after struct{ TokenHash string }
+	if err := db.Table("auth_tokens").Select("token_hash").Where("user_id=? AND purpose='verify'", id).Take(&after).Error; err != nil || after.TokenHash != before.TokenHash {
+		t.Fatal("a recent failed or delayed send bypassed the resend cooldown")
 	}
 }
