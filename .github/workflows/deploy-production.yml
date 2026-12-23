@@ -91,6 +91,18 @@ jobs:
           NEXT_PUBLIC_RELEASE_REVISION: ${{ steps.release.outputs.sha }}
         run: npm run cf:build --workspace @pocket-buddy/web
 
+      - name: Recheck backend revision immediately before frontend deployment
+        if: steps.release.outputs.deploy == 'true'
+        env:
+          EXPECTED_REVISION: ${{ steps.release.outputs.sha }}
+        run: >-
+          python3 scripts/production-smoke.py
+          --stage backend
+          --web-origin https://pocketbuddy.ramaastra.workers.dev
+          --api-origin https://pocket-buddy-api.onrender.com
+          --expected-revision "$EXPECTED_REVISION"
+          --attempts 6 --interval-seconds 2
+
       - name: Deploy Worker
         if: steps.release.outputs.deploy == 'true'
         env:
