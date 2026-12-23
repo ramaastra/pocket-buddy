@@ -59,6 +59,9 @@ func registerRecurringRoutes(auth *gin.RouterGroup, db *gorm.DB, origin string) 
 	g.POST("/occurrences/:id/confirm", requireOrigin(origin), requireCSRF(), resolveOccurrence(db, true))
 	g.POST("/occurrences/:id/skip", requireOrigin(origin), requireCSRF(), resolveOccurrence(db, false))
 }
+
+const maxRecurringOccurrencesPerSync = 250
+
 func listRecurring(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		user := c.MustGet("auth").(authContext).UserID
@@ -83,19 +86,24 @@ func listRecurring(db *gorm.DB) gin.HandlerFunc {
 // Materialize due dates under row locks so concurrent requests cannot duplicate them.
 func materializeRecurring(tx *gorm.DB, user string, through time.Time) error {
 	var rows []recurringRecord
-	if err := tx.Table("recurring_transactions").Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ? AND deleted_at IS NULL AND paused_at IS NULL AND next_occurrence <= ?", user, through).Find(&rows).Error; err != nil {
+	if err := tx.Table("recurring_transactions").Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ? AND deleted_at IS NULL AND paused_at IS NULL AND next_occurrence <= ?", user, through).Order("next_occurrence, id").Find(&rows).Error; err != nil {
 		return err
 	}
+	generated := 0
 	for _, row := range rows {
 		next := row.NextOccurrence
-		for !next.After(through) {
+		for !next.After(through) && generated < maxRecurringOccurrencesPerSync {
 			if err := tx.Exec(`INSERT INTO recurring_occurrences (id, recurring_transaction_id, user_id, scheduled_date, status, description, category_id, kind, amount, merchant, note) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?) ON CONFLICT (recurring_transaction_id, scheduled_date) DO NOTHING`, uuid.NewString(), row.ID, user, next, row.Description, row.CategoryID, row.Kind, row.Amount, row.Merchant, row.Note).Error; err != nil {
 				return err
 			}
+			generated++
 			next = nextRecurringDate(next, row.AnchorDate, row.Frequency)
 		}
 		if err := tx.Table("recurring_transactions").Where("id = ? AND user_id = ?", row.ID, user).Update("next_occurrence", next).Error; err != nil {
 			return err
+		}
+		if generated >= maxRecurringOccurrencesPerSync {
+			break
 		}
 	}
 	return nil

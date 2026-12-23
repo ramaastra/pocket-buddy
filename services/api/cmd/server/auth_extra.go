@@ -5,9 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/mail"
@@ -227,7 +226,7 @@ func issueAuthToken(db *gorm.DB, userID, email, purpose, origin string) error {
 			// account cooldown allows a safe resend and expiry still bounds its life.
 			if sender(email, purpose, raw, origin) != nil {
 				// Log only a fixed provider label; errors can contain recipient data.
-				log.Printf("auth mail delivery failed (provider=%s)", provider)
+				slog.Error("transactional email delivery failed", "provider", provider)
 			}
 		}()
 	}
@@ -438,15 +437,20 @@ func deleteAccount(db *gorm.DB, secure bool) gin.HandlerFunc {
 
 // Purges only explicitly deleted accounts, after their 30-day retention period.
 // Foreign keys remove their associated records atomically.
+const accountPurgeBatchSize = 25
+
 func purgeDeletedAccounts(db *gorm.DB) error {
-	return db.Exec("DELETE FROM users WHERE deleted_at IS NOT NULL AND deleted_at <= ?", time.Now().UTC().Add(-30*24*time.Hour)).Error
+	return db.Exec(`DELETE FROM users WHERE id IN (
+		SELECT id FROM users WHERE deleted_at IS NOT NULL AND deleted_at <= ?
+		ORDER BY deleted_at, id FOR UPDATE SKIP LOCKED LIMIT ?
+	)`, time.Now().UTC().Add(-30*24*time.Hour), accountPurgeBatchSize).Error
 }
 
 func startAccountPurge(db *gorm.DB) {
 	go func() {
 		for {
 			if err := purgeDeletedAccounts(db); err != nil {
-				fmt.Println("account retention cleanup failed")
+				slog.Error("background operation failed", "operation", "account_retention_cleanup")
 			}
 			time.Sleep(time.Hour)
 		}

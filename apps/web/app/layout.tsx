@@ -17,6 +17,7 @@ const theme = createTheme({ fontFamily: '"Plus Jakarta Sans Variable", ui-sans-s
 export const metadata: Metadata = {
   title: 'Pocket Buddy',
   description: 'Track income, expenses, and budgets.',
+  other: { 'pocket-buddy-release': process.env.NEXT_PUBLIC_RELEASE_REVISION ?? 'unknown' },
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

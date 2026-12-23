@@ -2,31 +2,10 @@ name: CI
 
 on:
   pull_request:
-    paths:
-      - "apps/web/**"
-      - "services/api/**"
-      - "scripts/test-auth-browser.*"
-      - "scripts/test-api-image.sh"
-      - "docker-compose.yml"
-      - "package.json"
-      - "package-lock.json"
-      - "docs/**"
-      - ".github/workflows/**"
-      - ".github/dependabot.yml"
   push:
     branches:
-      - "**"
-    paths:
-      - "apps/web/**"
-      - "services/api/**"
-      - "scripts/test-auth-browser.*"
-      - "scripts/test-api-image.sh"
-      - "docker-compose.yml"
-      - "package.json"
-      - "package-lock.json"
-      - "docs/**"
-      - ".github/workflows/**"
-      - ".github/dependabot.yml"
+      - master
+      - feat/production-deployment-readiness
 
 permissions:
   contents: read
@@ -76,6 +55,14 @@ jobs:
       - name: Install locked frontend dependencies
         run: npm ci
 
+      - name: Validate workflow files
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 .github/workflows/*.yml
+
+      - name: Validate operational scripts and mocked production smoke checks
+        run: |
+          bash -n scripts/*.sh
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
       - name: Lint frontend
         run: npm run --workspace @pocket-buddy/web lint
 
@@ -99,6 +86,9 @@ jobs:
       - name: Run Go unit and PostgreSQL integration tests
         working-directory: services/api
         run: go test -count=1 ./...
+
+      - name: Exercise encrypted PostgreSQL backup and isolated restore
+        run: scripts/test-postgres-backup-restore.sh
 
       - name: Build and smoke test production API image
         run: scripts/test-api-image.sh
@@ -124,7 +114,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/pocket-buddy-api" >"$RUNNER_TEMP/pocket-buddy-api.log" 2>&1 &
           NEXT_PUBLIC_API_URL=http://localhost:8080 npm run dev --workspace @pocket-buddy/web >"$RUNNER_TEMP/pocket-buddy-web.log" 2>&1 &
-          for attempt in {1..60}; do
+          for _ in {1..60}; do
             if curl --fail --silent http://localhost:8080/api/health >/dev/null \
               && curl --fail --silent http://localhost:3000/sign-up >/dev/null; then
               exit 0

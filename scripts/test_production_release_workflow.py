@@ -1,0 +1,46 @@
+from pathlib import Path
+import unittest
+
+
+WORKFLOW = Path(__file__).parents[1] / ".github/workflows/deploy-production.yml"
+
+
+class ProductionReleaseWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = WORKFLOW.read_text()
+
+    def test_workflow_is_inert_until_owner_enables_it_on_production_branch(self):
+        self.assertIn("vars.ENABLE_PRODUCTION_DEPLOYMENT == 'true'", self.text)
+        self.assertIn("github.ref == 'refs/heads/feat/production-deployment-readiness'", self.text)
+        self.assertIn("feat/production-deployment-readiness", self.text)
+        self.assertIn("workflow_dispatch:", self.text)
+
+    def test_release_checks_precede_build_and_deploy_and_final_smoke_follows(self):
+        preflight = self.text.index("Verify backend readiness and exact revision before frontend build")
+        build = self.text.index("Build OpenNext Worker for the exact release")
+        deploy = self.text.index("- name: Deploy Worker")
+        final_smoke = self.text.index("Verify deployed frontend, proxy, and release revision")
+        self.assertLess(preflight, build)
+        self.assertLess(build, deploy)
+        self.assertLess(deploy, final_smoke)
+        self.assertIn("if: steps.release.outputs.deploy == 'true'", self.text[preflight:final_smoke])
+
+    def test_cloudflare_credentials_are_only_scoped_to_deploy_step(self):
+        self.assertEqual(self.text.count("secrets.CLOUDFLARE_API_TOKEN"), 1)
+        self.assertEqual(self.text.count("secrets.CLOUDFLARE_ACCOUNT_ID"), 1)
+        deploy = self.text.index("- name: Deploy Worker")
+        credentials = self.text.index("CLOUDFLARE_API_TOKEN:", deploy)
+        next_step = self.text.find("\n      - name:", credentials)
+        self.assertGreater(next_step, credentials)
+        self.assertNotIn("CLOUDFLARE_API_TOKEN", self.text[:deploy])
+        self.assertNotIn("CLOUDFLARE_API_TOKEN", self.text[next_step:])
+
+    def test_no_render_deploy_trigger_or_production_database_secret_is_added(self):
+        self.assertNotIn("RENDER_API_KEY", self.text)
+        self.assertNotIn("DATABASE_URL", self.text)
+        self.assertNotIn("deploy-hook", self.text.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

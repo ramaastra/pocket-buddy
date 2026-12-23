@@ -3,6 +3,7 @@ services:
     name: pocket-buddy-api
     runtime: docker
     plan: free
+    autoDeployTrigger: checksPass
     rootDir: services/api
     dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
