@@ -4,9 +4,35 @@ import (
 	"bufio"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
 )
+
+func TestSharedDemoBlocksWritesButAllowsPreviewAndLogout(t *testing.T) {
+	t.Setenv("DEMO_ACCOUNT_EMAIL", "demo@example.test")
+	for _, test := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodPost, "/api/transactions", http.StatusForbidden},
+		{http.MethodDelete, "/api/auth/account", http.StatusForbidden},
+		{http.MethodPost, "/api/transactions/extract", http.StatusNoContent},
+		{http.MethodPost, "/api/auth/logout", http.StatusNoContent},
+	} {
+		r := gin.New()
+		r.Use(func(c *gin.Context) { c.Set("auth", authContext{Email: "demo@example.test"}); c.Next() }, protectDemoWrites())
+		r.Any("/*path", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, httptest.NewRequest(test.method, test.path, nil))
+		if response.Code != test.want {
+			t.Errorf("%s %s: got %d, want %d", test.method, test.path, response.Code, test.want)
+		}
+	}
+}
 
 func TestLocalAuthMailUsesFragmentAndRejectsExternalHost(t *testing.T) {
 	t.Setenv("MAILPIT_HOST", "example.com")

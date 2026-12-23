@@ -2,6 +2,7 @@
   "name": "pocket-buddy",
   "private": true,
   "workspaces": ["apps/*"],
-  "overrides": {"next": {"postcss": "8.5.33"}},
+  "devDependencies": {"terser": "5.51.4"},
+  "overrides": {"next": {"postcss": "8.5.33"}, "terser": "$terser"},
   "scripts": {"dev:web": "npm --workspace apps/web run dev"}
 }

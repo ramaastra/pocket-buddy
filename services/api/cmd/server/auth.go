@@ -64,6 +64,7 @@ func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies
 
 	auth := r.Group("/api")
 	auth.Use(loadSession(db))
+	auth.Use(protectDemoWrites())
 	auth.GET("/auth/me", func(c *gin.Context) {
 		identity := c.MustGet("auth").(authContext)
 		c.JSON(http.StatusOK, gin.H{"user": gin.H{"id": identity.UserID, "email": identity.Email, "name": identity.Name}, "csrfToken": identity.CSRF})

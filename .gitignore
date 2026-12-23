@@ -3,6 +3,8 @@
 !.env.example
 .next/
 .next-dev/
+.open-next/
+.wrangler/
 node_modules/
 services/api/tmp/
 coverage.out

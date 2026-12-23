@@ -49,6 +49,17 @@ type Transaction struct {
 }
 
 func main() {
+	if os.Getenv("APP_ENV") == "production" {
+		if !strings.HasPrefix(env("WEB_ORIGIN", ""), "https://") || env("COOKIE_SECURE", "") != "true" {
+			log.Fatal("production requires an HTTPS WEB_ORIGIN and COOKIE_SECURE=true")
+		}
+		if !strings.Contains(env("DATABASE_URL", ""), "sslmode=require") && !strings.Contains(env("DATABASE_URL", ""), "sslmode=verify-full") {
+			log.Fatal("production DATABASE_URL must require TLS")
+		}
+		if env("MAIL_PROVIDER", "") != "gmail_api" {
+			log.Fatal("production requires MAIL_PROVIDER=gmail_api; Mailpit is local only")
+		}
+	}
 	dsn := env("DATABASE_URL", "postgres://pocket_buddy:local_dev_only@localhost:5432/pocket_buddy?sslmode=disable")
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {

@@ -7,7 +7,7 @@
 - API: Go with Gin, JSON REST (`services/api`). Business rules and authentication belong here.
 - Database: PostgreSQL. GORM handles routine persistence; schema changes use explicit versioned SQL migrations via `golang-migrate`.
 - Local orchestration: Docker Compose.
-- Local email testing: Mailpit captures verification and password-reset emails without delivering them externally. A production email provider remains to be configured.
+- Local email testing: Mailpit captures verification and password-reset emails without delivering them externally. Production mail uses Gmail API over HTTPS when configured; see [deployment](deployment.md) for OAuth setup and launch limits.
 - AI extraction: Gemini API called server-side from Go. Keep provider-specific request/response handling behind an interface.
 
 ## Service boundaries
@@ -24,7 +24,7 @@ The browser calls the Go API. The Go API validates inputs, enforces user ownersh
 
 ## Local development
 
-Run `docker compose up --build` for the web client on port 3000, API on 8080, PostgreSQL on 5432, and Mailpit web UI on 8025. Mail is restricted to local Mailpit. The migration runner uses a separate connection pool from the application. Existing unversioned Pocket Buddy tables cause startup to stop before migrations are applied. Follow [the database adoption procedure](database-adoption.md); do not apply the initial migration blindly or destroy existing data. This project is for local development only.
+Run `docker compose up --build` for the web client on port 3000, API on 8080, PostgreSQL on 5432, and Mailpit web UI on 8025. Local mail is restricted to Mailpit. The migration runner uses a separate connection pool from the application. Existing unversioned Pocket Buddy tables cause startup to stop before migrations are applied. Follow [the database adoption procedure](database-adoption.md); do not apply the initial migration blindly or destroy existing data. A $0 public pilot deployment path is documented in [deployment](deployment.md); its free hosting services have cold starts, usage limits, and no SLA.
 
 ## Implementation status
 

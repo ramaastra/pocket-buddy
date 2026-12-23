@@ -6,6 +6,9 @@
     "dev": "next dev -p 3000",
     "build": "next build",
     "start": "next start -p 3000",
+    "cf:build": "npx --yes @opennextjs/cloudflare@1.21.2 build",
+    "cf:preview": "npx --yes wrangler@4.176.2 dev",
+    "cf:deploy": "npx --yes wrangler@4.176.2 deploy",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "lint": "next lint"
   },
@@ -21,9 +24,11 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@opennextjs/cloudflare": "1.21.2",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "wrangler": "4.176.2"
   }
 }
