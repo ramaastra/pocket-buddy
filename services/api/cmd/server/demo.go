@@ -155,30 +155,10 @@ func demoLifecycle(db *gorm.DB, secureConfig ...bool) gin.HandlerFunc {
 					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "This demo session has expired", "code": "demo_expired"})
 					return
 				}
-				tracksActivity := qualifyingDemoActivity(c)
-				if tracksActivity && a.DemoExpiresAt != nil {
-					if rawToken, tokenErr := c.Cookie(sessionCookieName); tokenErr == nil {
-						if rawCSRF, csrfErr := c.Cookie(csrfCookieName); csrfErr == nil {
-							cookieExpiry := minTime(now.Add(demoInactivity), *a.DemoExpiresAt)
-							setAuthCookies(c, rawToken, rawCSRF, secure, cookieExpiry.Sub(now))
-						}
-					}
-				}
 				c.Next()
-				if c.Writer.Status() < http.StatusBadRequest && tracksActivity && a.DemoExpiresAt != nil {
-					activityAt := time.Now().UTC()
-					idle := minTime(activityAt.Add(demoInactivity), *a.DemoExpiresAt)
-					if err := persistDemoActivity(db, a.UserID, a.SessionID, activityAt, idle); err != nil {
-						if errors.Is(err, errDemoExpired) {
-							slogDemo("demo.session", "activity_rejected_after_revocation", c.GetString("request_id"), a.UserID)
-						} else {
-							slogDemo("demo.session", "activity_persistence_unavailable", c.GetString("request_id"), a.UserID)
-						}
-					}
-				}
 				if c.Request.Method == http.MethodPost || c.Request.Method == http.MethodPut || c.Request.Method == http.MethodPatch || c.Request.Method == http.MethodDelete {
 					route := c.FullPath()
-					if route != "/api/auth/logout" && route != "/api/auth/demo/reset" {
+					if route != "/api/auth/logout" && route != "/api/auth/demo/reset" && route != "/api/auth/demo/activity" {
 						slogDemoWith("demo.resource", strings.ToLower(c.Request.Method), c.GetString("request_id"), a.UserID, "route", route, "status", c.Writer.Status())
 					}
 				}
@@ -189,8 +169,12 @@ func demoLifecycle(db *gorm.DB, secureConfig ...bool) gin.HandlerFunc {
 	}
 }
 
-func persistDemoActivity(db *gorm.DB, userID, sessionID string, now, idle time.Time) error {
-	return db.Transaction(func(tx *gorm.DB) error {
+func persistDemoActivityIfDue(db *gorm.DB, userID, sessionID string, lastActivityAt, now, idle time.Time) (bool, error) {
+	if now.Sub(lastActivityAt) < demoActivityWriteInterval {
+		return false, nil
+	}
+	updated := false
+	err := db.Transaction(func(tx *gorm.DB) error {
 		var lockedID string
 		if err := tx.Raw("SELECT id FROM users WHERE id=? AND account_type='demo' AND demo_revoked_at IS NULL AND demo_expires_at>? AND demo_idle_expires_at>? AND deleted_at IS NULL FOR UPDATE", userID, now, now).Scan(&lockedID).Error; err != nil {
 			return err
@@ -219,8 +203,42 @@ func persistDemoActivity(db *gorm.DB, userID, sessionID string, now, idle time.T
 		if result.RowsAffected != 1 {
 			return errDemoExpired
 		}
+		updated = true
 		return nil
 	})
+	return updated, err
+}
+
+func demoUserActivity(db *gorm.DB, secure bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		identity := c.MustGet("auth").(authContext)
+		if identity.AccountType != "demo" || identity.DemoExpiresAt == nil {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "This operation is unavailable for this account", "code": "demo_forbidden"})
+			return
+		}
+		now := time.Now().UTC()
+		idle := minTime(now.Add(demoInactivity), *identity.DemoExpiresAt)
+		updated, err := persistDemoActivityIfDue(db, identity.UserID, identity.SessionID, identity.LastActivityAt, now, idle)
+		if err != nil {
+			if errors.Is(err, errDemoExpired) {
+				clearAuthCookies(c, secure)
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "This demo session has expired", "code": "demo_expired"})
+			} else {
+				slogDemo("demo.session", "activity_persistence_unavailable", c.GetString("request_id"), identity.UserID)
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "Demo session activity could not be saved", "code": "demo_unavailable"})
+			}
+			return
+		}
+		if updated {
+			if rawToken, tokenErr := c.Cookie(sessionCookieName); tokenErr == nil {
+				if rawCSRF, csrfErr := c.Cookie(csrfCookieName); csrfErr == nil {
+					setAuthCookies(c, rawToken, rawCSRF, secure, idle.Sub(now))
+				}
+			}
+			slogDemo("demo.session", "activity_persisted", c.GetString("request_id"), identity.UserID)
+		}
+		c.Status(http.StatusNoContent)
+	}
 }
 
 func configureDemoLimits(db *gorm.DB, limits demoLimits) error {

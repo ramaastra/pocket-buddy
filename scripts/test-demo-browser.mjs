@@ -122,6 +122,19 @@ async function click(browser, label) {
   if (!didClick) throw new Error(`button unavailable: ${label}`);
 }
 
+async function trustedClick(browser, label) {
+  const rect = await evaluate(browser, `(() => {
+    const target = [...document.querySelectorAll('a,button')].find((item) => (item.innerText || item.textContent || '').replace(/\\s+/g, ' ').trim() === ${JSON.stringify(label)});
+    if (!target) return null;
+    const box = target.getBoundingClientRect();
+    return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+  })()`);
+  if (!rect) throw new Error(`trusted click target unavailable: ${label}`);
+  await browser.client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y });
+  await browser.client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+  await browser.client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+}
+
 async function api(browser, path, method = 'GET', body, csrf) {
   return evaluate(browser, `(async () => {
     const response = await fetch(${JSON.stringify(`${apiOrigin}/api${path}`)}, {
@@ -138,6 +151,19 @@ function updateExpiry(userID) {
   const result = spawnSync('docker', ['compose', '--env-file', '/dev/null', 'exec', '--no-TTY', 'db', 'psql', '-U', 'pocket_buddy', '-d', 'pocket_buddy', '-v', 'ON_ERROR_STOP=1', '--tuples-only', '--no-align', '--command', sql], { encoding: 'utf8' });
   if (result.status !== 0) throw new Error('could not set synthetic demo expiry in local test database');
   if (!result.stdout.trim().endsWith('t')) throw new Error('synthetic demo account expiry was not updated');
+}
+
+function backdateActivity(userID) {
+  const sql = `UPDATE sessions SET last_activity_at=now()-interval '2 minutes' WHERE user_id='${userID}'; UPDATE users SET demo_idle_expires_at=now()+interval '20 minutes' WHERE id='${userID}' AND account_type='demo'; SELECT count(*) > 0 FROM sessions WHERE user_id='${userID}' AND last_activity_at < now()-interval '1 minute'`;
+  const result = spawnSync('docker', ['compose', '--env-file', '/dev/null', 'exec', '--no-TTY', 'db', 'psql', '-U', 'pocket_buddy', '-d', 'pocket_buddy', '-v', 'ON_ERROR_STOP=1', '--tuples-only', '--no-align', '--command', sql], { encoding: 'utf8' });
+  if (result.status !== 0 || !result.stdout.trim().endsWith('t')) throw new Error('could not prepare synthetic activity timestamp');
+}
+
+function activityWasRefreshed(userID) {
+  const sql = `SELECT last_activity_at > now()-interval '1 minute' FROM sessions WHERE user_id='${userID}' ORDER BY last_activity_at DESC LIMIT 1`;
+  const result = spawnSync('docker', ['compose', '--env-file', '/dev/null', 'exec', '--no-TTY', 'db', 'psql', '-U', 'pocket_buddy', '-d', 'pocket_buddy', '-v', 'ON_ERROR_STOP=1', '--tuples-only', '--no-align', '--command', sql], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error('could not read synthetic activity timestamp');
+  return result.stdout.trim().endsWith('t');
 }
 
 try {
@@ -161,6 +187,16 @@ try {
   const firstCategories = await api(first, '/categories');
   const firstTransactions = await api(first, '/transactions?limit=100&page=1');
   check(firstCategories.status === 200 && firstTransactions.status === 200 && firstTransactions.body.transactions.length > 0, 'seed dataset is loaded through financial APIs');
+  backdateActivity(firstID);
+  if (activityWasRefreshed(firstID)) throw new Error('passive page loading refreshed the synthetic activity timestamp');
+  await evaluate(first, `(() => { const original = window.fetch.bind(window); window.__activityProbe = { trusted: false, requests: [] }; window.addEventListener('pointerdown', (event) => { window.__activityProbe.trusted = event.isTrusted; }, { once: true, capture: true }); window.fetch = async (...args) => { const response = await original(...args); if (String(args[0]).includes('/auth/demo/activity')) window.__activityProbe.requests.push(response.status); return response; }; })()`);
+  await trustedClick(first, 'Transactions');
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  const activityProbe = await evaluate(first, `JSON.stringify({ pathname: location.pathname, probe: window.__activityProbe })`);
+  const activityProbeResult = JSON.parse(activityProbe);
+  if (!activityProbeResult.probe.trusted || !activityProbeResult.probe.requests.includes(204)) throw new Error(`trusted activity signal was not accepted: ${activityProbe}`);
+  if (!activityWasRefreshed(firstID)) throw new Error(`trusted activity was not persisted: ${activityProbe}`);
+  pass('trusted user navigation to a read-only page refreshes inactivity without a background heartbeat');
 
   currentStage = 'second independent browser';
   const second = await startBrowser('second');

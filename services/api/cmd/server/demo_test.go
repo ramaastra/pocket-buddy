@@ -173,7 +173,7 @@ func TestAuthenticationDatabaseOutageIsServiceUnavailable(t *testing.T) {
 	}
 }
 
-func TestDemoActivityPersistsOnlyAfterSuccessfulAuthorizedMutation(t *testing.T) {
+func TestDemoActivityRequiresExplicitAuthorizedSignalAndRefreshesCookiesAfterPersistence(t *testing.T) {
 	dsn := testDatabaseURL(t)
 	if err := runMigrations(dsn); err != nil {
 		t.Fatal(err)
@@ -225,8 +225,10 @@ func TestDemoActivityPersistsOnlyAfterSuccessfulAuthorizedMutation(t *testing.T)
 	}
 	r := gin.New()
 	r.Use(loadSession(db, true), demoLifecycle(db, true))
+	r.POST("/api/auth/demo/activity", requireOrigin("http://web.test"), requireCSRF(), demoUserActivity(db, true))
 	r.POST("/api/test-write", requireOrigin("http://web.test"), requireCSRF(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	r.GET("/api/test-poll", func(c *gin.Context) { c.Status(http.StatusOK) })
+	r.GET("/api/test-forbidden", func(c *gin.Context) { c.AbortWithStatus(http.StatusForbidden) })
 	request := func(method, path, csrf string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(method, path, nil)
@@ -254,6 +256,9 @@ func TestDemoActivityPersistsOnlyAfterSuccessfulAuthorizedMutation(t *testing.T)
 	if !readActivity().Equal(prior) {
 		t.Fatal("CSRF-rejected request extended demo activity")
 	}
+	if got := request(http.MethodPost, "/api/auth/demo/activity", ""); len(got.Result().Cookies()) != 0 {
+		t.Fatal("CSRF-rejected activity signal refreshed cookies")
+	}
 	if w := request(http.MethodGet, "/api/test-poll", ""); w.Code != http.StatusOK {
 		t.Fatalf("passive poll status=%d", w.Code)
 	}
@@ -266,16 +271,23 @@ func TestDemoActivityPersistsOnlyAfterSuccessfulAuthorizedMutation(t *testing.T)
 	if !readActivity().Equal(prior) {
 		t.Fatal("invalid route extended demo activity")
 	}
-	w := request(http.MethodPost, "/api/test-write", csrfCookie.Value)
+	forbidden := request(http.MethodGet, "/api/test-forbidden", "")
+	if forbidden.Code != http.StatusForbidden || len(forbidden.Result().Cookies()) != 0 || !readActivity().Equal(prior) {
+		t.Fatalf("forbidden request extended activity or refreshed cookies: status=%d", forbidden.Code)
+	}
+	w := request(http.MethodPost, "/api/auth/demo/activity", csrfCookie.Value)
 	if w.Code != http.StatusNoContent {
-		t.Fatalf("valid mutation status=%d", w.Code)
+		t.Fatalf("valid activity status=%d body=%s", w.Code, w.Body.String())
 	}
 	if !readActivity().After(prior) {
-		t.Fatal("successful authorized mutation did not extend activity")
+		t.Fatal("authorized activity signal did not extend activity")
 	}
 	setCookies := w.Result().Cookies()
-	if len(setCookies) != 2 || !setCookies[0].Secure || !setCookies[0].HttpOnly || setCookies[0].SameSite != http.SameSiteStrictMode || !setCookies[1].Secure || setCookies[1].HttpOnly || setCookies[1].SameSite != http.SameSiteStrictMode {
+	if len(setCookies) != 2 || !setCookies[0].Secure || !setCookies[0].HttpOnly || setCookies[0].SameSite != http.SameSiteStrictMode || !setCookies[1].Secure || setCookies[1].HttpOnly || setCookies[1].SameSite != http.SameSiteStrictMode || setCookies[0].Path != "/" || setCookies[1].Path != "/" || setCookies[0].Domain != "" || setCookies[1].Domain != "" || setCookies[0].MaxAge < int(demoInactivity.Seconds())-2 || setCookies[0].MaxAge > int(demoInactivity.Seconds()) || setCookies[1].MaxAge != setCookies[0].MaxAge {
 		t.Fatalf("activity refresh cookie policy mismatch: %+v", setCookies)
+	}
+	if got := request(http.MethodPost, "/api/auth/demo/activity", csrfCookie.Value); got.Code != http.StatusNoContent || len(got.Result().Cookies()) != 0 {
+		t.Fatalf("coalesced activity unexpectedly refreshed cookies: status=%d cookies=%v", got.Code, got.Result().Cookies())
 	}
 	resetWriter := httptest.NewRecorder()
 	resetCtx := gin.CreateTestContextOnly(resetWriter, r)
@@ -318,43 +330,15 @@ func TestDemoActivityPersistsOnlyAfterSuccessfulAuthorizedMutation(t *testing.T)
 	}
 }
 
-func TestDemoActivityExcludesPassiveSessionAndRecurringSync(t *testing.T) {
-	for _, path := range []string{"/api/auth/me", "/api/recurring/sync", "/api/auth/logout"} {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest("GET", path, nil)
-		if qualifyingDemoActivity(c) {
-			t.Errorf("%s must not extend a demo idle deadline", path)
-		}
+func TestDemoActivityCoalescingShortCircuitsBeforeDatabaseTransaction(t *testing.T) {
+	db, err := gorm.Open(postgres.Open("host=127.0.0.1 port=1 user=invalid dbname=invalid sslmode=disable"), &gorm.Config{DisableAutomaticPing: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	r := gin.New()
-	r.POST("/api/transactions", func(c *gin.Context) {
-		if !qualifyingDemoActivity(c) {
-			c.Status(500)
-			return
-		}
-		c.Status(204)
-	})
-	r.GET("/api/transactions", func(c *gin.Context) {
-		if qualifyingDemoActivity(c) {
-			c.Status(500)
-			return
-		}
-		c.Status(200)
-	})
-	write := httptest.NewRecorder()
-	r.ServeHTTP(write, httptest.NewRequest("POST", "/api/transactions", nil))
-	if write.Code != 204 {
-		t.Fatal("successful authenticated mutation should qualify for activity persistence")
-	}
-	read := httptest.NewRecorder()
-	r.ServeHTTP(read, httptest.NewRequest("GET", "/api/transactions", nil))
-	if read.Code != 200 {
-		t.Fatal("passive read must not qualify for activity persistence")
-	}
-	unknown := httptest.NewRecorder()
-	r.ServeHTTP(unknown, httptest.NewRequest("POST", "/api/unknown", nil))
-	if unknown.Code != 404 {
-		t.Fatal("unmatched route unexpectedly reached activity handler")
+	now := time.Now().UTC()
+	updated, err := persistDemoActivityIfDue(db, uuid.NewString(), uuid.NewString(), now.Add(-30*time.Second), now, now.Add(demoInactivity))
+	if err != nil || updated {
+		t.Fatalf("coalesced activity reached database: updated=%v err=%v", updated, err)
 	}
 }
 
@@ -457,7 +441,7 @@ func TestDemoProvisioningCapacityAndResetIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := created.User.ExpiresAt.Add(-demoLifetime)
-	if err := persistDemoActivity(tx, created.User.ID, currentSession.ID, base.Add(30*time.Second), base.Add(30*time.Second+demoInactivity)); err != nil {
+	if updated, err := persistDemoActivityIfDue(tx, created.User.ID, currentSession.ID, beforeActivity, base.Add(30*time.Second), base.Add(30*time.Second+demoInactivity)); err != nil || updated {
 		t.Fatal(err)
 	}
 	var afterCoalesced time.Time
@@ -467,7 +451,7 @@ func TestDemoProvisioningCapacityAndResetIntegration(t *testing.T) {
 	if !afterCoalesced.Equal(beforeActivity) {
 		t.Fatal("demo activity wrote before the one-minute coalescing interval")
 	}
-	if err := persistDemoActivity(tx, created.User.ID, currentSession.ID, base.Add(65*time.Second), base.Add(65*time.Second+demoInactivity)); err != nil {
+	if updated, err := persistDemoActivityIfDue(tx, created.User.ID, currentSession.ID, afterCoalesced, base.Add(65*time.Second), base.Add(65*time.Second+demoInactivity)); err != nil || !updated {
 		t.Fatal(err)
 	}
 	var afterPersist time.Time

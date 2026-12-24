@@ -52,13 +52,14 @@ type authUser struct {
 }
 
 type authContext struct {
-	UserID        string
-	Email         string
-	Name          string
-	CSRF          string
-	SessionID     string
-	AccountType   string
-	DemoExpiresAt *time.Time
+	UserID         string
+	Email          string
+	Name           string
+	CSRF           string
+	SessionID      string
+	LastActivityAt time.Time
+	AccountType    string
+	DemoExpiresAt  *time.Time
 }
 
 func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies bool, registrationEnabled bool, configuredLimits ...demoLimits) {
@@ -67,7 +68,7 @@ func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies
 		limits = configuredLimits[0]
 	}
 	r.GET("/api/auth/config", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"publicRegistrationEnabled": registrationEnabled, "demoEnabled": demoEnabled()})
+		c.JSON(http.StatusOK, gin.H{"publicRegistrationEnabled": registrationEnabled, "demoEnabled": demoEnabled(), "demoActivityIntervalMilliseconds": demoActivityWriteInterval.Milliseconds()})
 	})
 	r.POST("/api/auth/demo", requireOrigin(origin), demoCreationRateLimit(limits.PerIPPerHour), demoStart(db, secureCookies, limits))
 	r.POST("/api/auth/register", requireOrigin(origin), authRateLimit(), registerAccountWhenEnabled(db, origin, registrationEnabled))
@@ -93,6 +94,7 @@ func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies
 	auth.POST("/auth/logout", requireOrigin(origin), requireCSRF(), logout(db, secureCookies))
 	auth.DELETE("/auth/account", requireOrigin(origin), requireCSRF(), deleteAccount(db, secureCookies))
 	auth.POST("/auth/demo/reset", requireOrigin(origin), requireCSRF(), demoReset(db, limits, secureCookies))
+	auth.POST("/auth/demo/activity", requireOrigin(origin), requireCSRF(), demoUserActivity(db, secureCookies))
 
 	registerTransactionRoutes(auth, db, origin)
 	registerExtractionRoutes(auth, db, origin)
@@ -233,17 +235,10 @@ func loadSession(db *gorm.DB, secure bool) gin.HandlerFunc {
 			return
 		}
 		csrf, _ := c.Cookie(csrfCookieName)
-		c.Set("auth", authContext{UserID: result.UserID, Email: result.Email, Name: result.Name, CSRF: csrf, SessionID: result.SessionID, AccountType: result.AccountType, DemoExpiresAt: result.DemoExpiresAt})
+		c.Set("auth", authContext{UserID: result.UserID, Email: result.Email, Name: result.Name, CSRF: csrf, SessionID: result.SessionID, LastActivityAt: result.LastActivityAt, AccountType: result.AccountType, DemoExpiresAt: result.DemoExpiresAt})
 		c.Set("csrf_hash", result.CSRFHash)
 		c.Next()
 	}
-}
-
-func qualifyingDemoActivity(c *gin.Context) bool {
-	if c.FullPath() == "" || c.FullPath() == "/api/auth/me" || c.FullPath() == "/api/recurring/sync" || c.FullPath() == "/api/auth/logout" || c.FullPath() == "/api/auth/demo/reset" {
-		return false
-	}
-	return c.Request.Method == http.MethodPost || c.Request.Method == http.MethodPut || c.Request.Method == http.MethodPatch || c.Request.Method == http.MethodDelete
 }
 
 func logout(db *gorm.DB, secure bool) gin.HandlerFunc {

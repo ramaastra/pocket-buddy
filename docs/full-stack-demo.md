@@ -14,7 +14,7 @@ This document describes the implementation on `feat/full-stack-demo`. The featur
 | ADR-4D-006 emergency disable | `DEMO_ENABLED=false` blocks access and provisioning; startup durably revokes demo accounts and deletes sessions. Restart is required for environment changes. |
 | ADR-4D-007 legacy retirement | Shared credential/local demo removed. Production requires an explicit `required` or owner-attested `not_present` mode. `required` verifies the exact UUID together with a separately confirmed email marker; it never selects an account by email or immediately deletes financial rows. |
 | ADR-4D-008 quotas | Configurable limits and UTC daily window; account quotas count cumulative user creates and are not refunded by delete/reset/restore. Per-IP request limiter is process-local and supplementary. |
-| ADR-4D-009 activity persistence | Successful, CSRF-authorized mutating activity extends idle expiry at most once per configured interval (default one minute, never more than one minute); passive reads, `/auth/me`, logout, recurring sync, rejected requests, and invalid routes do not extend it. Hard expiry never changes. |
+| ADR-4D-009 activity persistence | Explicit activity signals from trusted pointer, keyboard, touch, or wheel input extend idle expiry at most once per configured interval (default one minute, never more than one minute). Ordinary reads, `/auth/me`, logout, recurring sync, failed/forbidden requests, invalid routes, and background polling do not extend it. Hard expiry never changes. |
 | ADR-4D-010 logging | Reuses `slog` and `X-Request-ID`; event metadata excludes IPs, financial fields, secrets, bodies, and raw URLs. Provider retention remains unverified. |
 | ADR-4D-011 recovery | Pre-exposure restore checklist requires demo disabled, session revocation, expiry reconciliation, registered-data verification, and owner approval. A synthetic local backup/restore rehearsal covers lifecycle, session, quota, and retirement state; restored production databases still require the owner-controlled checklist. |
 
@@ -35,7 +35,7 @@ sequenceDiagram
   API->>PostgreSQL: ownership and lifecycle checks
 ```
 
-Temporary users have `account_type=demo`, a hard expiry, idle expiry, and a durable revocation timestamp. The hard expiry is 24 hours from provisioning and is never extended. Qualifying authenticated activity extends the 30-minute idle expiry no more often than once a minute; `/auth/me`, recurring synchronization, logout, and unauthenticated requests do not count. A browser cookie expires at the idle deadline. Every authenticated request checks enabled status and both deadlines in PostgreSQL, so cleanup timing does not authorize access.
+Temporary users have `account_type=demo`, a hard expiry, idle expiry, and a durable revocation timestamp. The hard expiry is 24 hours from provisioning and is never extended. The frontend sends `POST /api/auth/demo/activity` only after trusted pointer, keyboard, touch, or wheel input, with client-side coalescing at the configured interval. It does not use a timer, route-load event, focus event, passive API response, or recurring synchronization as activity. The endpoint requires a valid demo session, Origin, and CSRF token. Only a durable activity update refreshes browser cookies; failed or forbidden requests do not. The backend coalesces writes to at most once per minute and caps idle expiry at the fixed hard expiry. A browser cookie expires at the persisted idle deadline. Every authenticated request checks enabled status and both deadlines in PostgreSQL, so cleanup timing does not authorize access.
 
 ```mermaid
 stateDiagram-v2
@@ -55,7 +55,8 @@ Reset locks the account and authenticated session rows, confirms the session is 
 
 | Method and route | Access | Behavior |
 |---|---|---|
-| `GET /api/auth/config` | Public | Returns `publicRegistrationEnabled` and `demoEnabled`; no credentials. |
+| `GET /api/auth/config` | Public | Returns `publicRegistrationEnabled`, `demoEnabled`, and the public `demoActivityIntervalMilliseconds` coalescing value; no credentials. |
+| `POST /api/auth/demo/activity` | Demo session, Origin and CSRF required | Explicit trusted-user activity signal. `204` accepted/coalesced, `401 demo_expired`, `403` prohibited or failed origin/CSRF, `503 demo_unavailable` on persistence failure. Only a persisted renewal refreshes cookies. |
 | `POST /api/auth/demo` | Public, exact configured Origin | Creates an isolated account and session. `201`; `503 demo_disabled` / `demo_capacity`; `429 demo_rate_limited` with `Retry-After`; `500 demo_unavailable` on unexpected failure. Safe retry creates a new account rather than taking over a prior one. |
 | `POST /api/auth/demo/reset` | Demo session, Origin and CSRF required | Atomically reseeds, keeps current session and original expiry; `200`, `401 demo_expired`, `403 demo_forbidden`, or `429 demo_limit_reached`. |
 | `GET /api/auth/me` | Existing session | Returns identity with `accountType`; demo identity includes `expiresAt`. |
@@ -80,7 +81,7 @@ Startup runs a cleanup batch; an in-process timer runs hourly while the API is a
 
 Emergency disablement: set `DEMO_ENABLED=false` in the API environment and restart the API. On startup, the service durably marks every temporary demo account revoked and deletes its sessions. New provisioning is rejected; protected demo requests are rejected even if an old session cookie remains. Re-enabling does not clear revocation. Do not re-enable until the owner has reviewed retained demo data and capacity.
 
-Before any restored database is exposed, keep demo disabled and restart the API to revoke restored demo sessions, reconcile expired/revoked demo accounts, verify registered-account integrity and quota state, then obtain owner approval before enabling demos. Test this with disposable synthetic PostgreSQL backup/restore copies. Restore safety has not been exercised in this implementation environment unless the test report explicitly says otherwise.
+Before any restored database is exposed, keep demo disabled and restart the API to revoke restored demo sessions, reconcile expired/revoked demo accounts, verify registered-account integrity and quota state, then obtain owner approval before enabling demos. A disposable synthetic PostgreSQL backup/restore rehearsal was exercised during implementation validation; production recovery still requires this owner-controlled checklist and approval.
 
 ## Legacy account and release gates
 

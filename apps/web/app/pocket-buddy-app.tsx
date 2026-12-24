@@ -396,6 +396,8 @@ export default function PocketBuddyApp() {
   const [session, setSession] = useState<Session | null>(null);
   const sessionRef = useRef<Session | null>(null);
   sessionRef.current = session;
+  const demoActivityInterval = useRef(60_000);
+  const lastDemoActivitySignal = useRef<number | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
   const [accountLoading, setAccountLoading] = useState(false);
   const [dataMode, setDataMode] = useState<'account' | null>(null);
@@ -424,6 +426,29 @@ export default function PocketBuddyApp() {
     setSessionReady(true);
   }, [replaceRoute]);
   useEffect(() => { void restoreSession(); }, [restoreSession]);
+  useEffect(() => {
+    if (!session || session.user.accountType !== 'demo') return;
+    let active = true;
+    void apiRequest<{ demoActivityIntervalMilliseconds?: number }>('/auth/config').then((config) => {
+      if (active && Number.isFinite(config.demoActivityIntervalMilliseconds)) {
+        demoActivityInterval.current = Math.max(1_000, Math.min(60_000, config.demoActivityIntervalMilliseconds!));
+      }
+    }).catch(() => { /* The approved one-minute default remains in effect. */ });
+    const signalActivity = (event: Event) => {
+      const current = sessionRef.current;
+      if (!event.isTrusted || current?.user.accountType !== 'demo') return;
+      const now = performance.now();
+      if (lastDemoActivitySignal.current !== null && now - lastDemoActivitySignal.current < demoActivityInterval.current) return;
+      lastDemoActivitySignal.current = now;
+      void apiRequest('/auth/demo/activity', {}, current.csrfToken).catch(() => { /* Expiry and outages are handled by protected API/session flows. */ });
+    };
+    const options: AddEventListenerOptions = { passive: true };
+    for (const name of ['pointerdown', 'keydown', 'touchstart', 'wheel']) window.addEventListener(name, signalActivity, options);
+    return () => {
+      active = false;
+      for (const name of ['pointerdown', 'keydown', 'touchstart', 'wheel']) window.removeEventListener(name, signalActivity, options);
+    };
+  }, [session]);
   async function loadAccount(current: Session) {
     const all = async (path: string) => {
       const items: ApiTransaction[] = [];
