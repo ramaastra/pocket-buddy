@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:17.12-alpine3.25
+    image: postgres:19.0-alpine3.25
     environment:
       POSTGRES_DB: pocket_buddy
       POSTGRES_USER: pocket_buddy
