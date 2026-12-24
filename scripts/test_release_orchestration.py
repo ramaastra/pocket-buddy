@@ -17,7 +17,7 @@ from release_orchestration import (
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 SHA_C = "c" * 40
-BRANCH = "feat/production-deployment-readiness"
+BRANCH = "master"
 REPOSITORY = "ramaastra/pocket-buddy"
 
 
@@ -42,11 +42,11 @@ class ReleaseOrchestrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported"):
             release_sha_from_event(self.push_event(), "workflow_run", REPOSITORY, BRANCH)
 
-    def test_single_active_branch_defaults_to_legacy_and_can_switch_to_master(self):
-        self.assertEqual(active_release_branch(None), BRANCH)
+    def test_production_authorization_requires_explicit_master_value(self):
         self.assertEqual(active_release_branch("master"), "master")
-        with self.assertRaisesRegex(ValueError, "must be master"):
-            active_release_branch("feature/untrusted")
+        for configured in (None, "", "feat/production-deployment-readiness", "feature/untrusted"):
+            with self.subTest(configured=configured), self.assertRaisesRegex(ValueError, "set to master"):
+                active_release_branch(configured)
         self.assertEqual(
             release_sha_from_event(self.push_event(), "push", REPOSITORY, BRANCH, SHA_A), SHA_A
         )
@@ -57,7 +57,7 @@ class ReleaseOrchestrationTests(unittest.TestCase):
         event = {"ref": "master", "repository": {"full_name": REPOSITORY}}
         self.assertEqual(release_sha_from_event(event, "workflow_dispatch", REPOSITORY, "master", SHA_A), SHA_A)
         with self.assertRaisesRegex(ValueError, "protected production branch"):
-            release_sha_from_event(event, "workflow_dispatch", REPOSITORY, BRANCH, SHA_A)
+            release_sha_from_event({**event, "ref": "feat/production-deployment-readiness"}, "workflow_dispatch", REPOSITORY, "master", SHA_A)
         with self.assertRaisesRegex(ValueError, "full lowercase"):
             release_sha_from_event(event, "workflow_dispatch", REPOSITORY, "master", "bad")
 

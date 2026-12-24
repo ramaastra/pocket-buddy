@@ -67,7 +67,7 @@ The Gmail API integration remains available for operators who have a production-
 
 ## 4. Configure Cloudflare
 
-1. The exact OpenNext and Wrangler versions are recorded in `apps/web/package.json` and the root lockfile. Production builds use `npm ci` in GitHub Actions and build the exact approved production branch commit.
+1. The exact OpenNext and Wrangler versions are recorded in `apps/web/package.json` and the root lockfile. Production builds use `npm ci` in GitHub Actions and build the exact approved `master` commit.
 2. Production frontend releases use `.github/workflows/deploy-production.yml`. It verifies `/api/health`, `/api/version` against Render's `RENDER_GIT_COMMIT`, and disabled registration before building and deploying with the existing OpenNext/Wrangler approach. See the activation and failure procedure in [operations.md](operations.md). Do not run a local production deploy outside that reviewed process.
 3. In Cloudflare Workers set the Worker name to `pocketbuddy`. The checked-in `wrangler.jsonc` enables `nodejs_compat`, serves `.open-next/assets` from the Worker, and enables the `workers.dev` route. The intended production origin is `https://pocketbuddy.ramaastra.workers.dev`.
 4. The build-time variable `API_ORIGIN` must be the Render service origin. It is a public address, not a secret. Do not provide a `NEXT_PUBLIC_API_URL` value. The workflow embeds the release commit in frontend metadata for the post-deploy smoke test. Set `XDG_CONFIG_HOME=/tmp` in restricted CI/dev environments where Wrangler cannot write its normal user config directory.
@@ -82,7 +82,7 @@ The current frontend cannot use that static-export path without a routing refact
 
 OpenNext on Cloudflare Workers remains the selected runtime and the Pages alternative is not enabled. The existing Worker handles the unbounded Next routes and the `/api/*` rewrite on one origin. Cloudflare's current OpenNext guide lists App Router and SSR support, while recommending vinext for new applications; the checked-in and validated OpenNext setup is retained as the deployment fallback. ([Cloudflare OpenNext adapter](https://developers.cloudflare.com/workers/framework-guides/web-apps/opennext/))
 
-Production release sequencing, owner activation, smoke tests, manual recovery and backup limitations are documented in [operations.md](operations.md). Automated frontend deployment remains disabled until the repository owner deliberately sets `ENABLE_PRODUCTION_DEPLOYMENT=true` and configures the scoped Cloudflare token.
+Production release sequencing, owner activation, smoke tests, manual recovery and backup limitations are documented in [operations.md](operations.md). Master deployment is enabled and requires `PRODUCTION_RELEASE_BRANCH=master`, `ENABLE_PRODUCTION_DEPLOYMENT=true`, and `ENABLE_RENDER_DEPLOY_HOOK=true`; the workflow stops before deployment if master authorization is missing or invalid.
 
 ## Environment variable reference
 
