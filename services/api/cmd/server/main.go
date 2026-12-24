@@ -76,7 +76,7 @@ func main() {
 	if err := runMigrations(dsn); err != nil {
 		log.Fatal("database migration failed")
 	}
-	if os.Getenv("APP_ENV") == "production" {
+	if os.Getenv("APP_ENV") == "production" || strings.TrimSpace(os.Getenv("LEGACY_SHARED_DEMO_RETIREMENT")) != "" {
 		if err := retireLegacyDemoFromEnvironment(db); err != nil {
 			log.Fatal("legacy shared demo retirement failed")
 		}
