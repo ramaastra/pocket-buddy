@@ -9,10 +9,11 @@ import (
 )
 
 // Profile values use minor units; changing currency does not convert stored amounts.
-func registerProfileRoutes(r *gin.Engine, db *gorm.DB, origin string) {
+func registerProfileRoutes(r *gin.Engine, db *gorm.DB, origin string, secureConfig ...bool) {
+	secure := len(secureConfig) > 0 && secureConfig[0]
 	g := r.Group("/api")
-	g.Use(loadSession(db))
-	g.Use(demoLifecycle(db))
+	g.Use(loadSession(db, secure))
+	g.Use(demoLifecycle(db, secure))
 	g.PUT("/profile", requireOrigin(origin), requireCSRF(), func(c *gin.Context) {
 		var input struct {
 			Name string `json:"name"`
@@ -26,7 +27,17 @@ func registerProfileRoutes(r *gin.Engine, db *gorm.DB, origin string) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Enter a name of 1 to 80 characters"})
 			return
 		}
-		if err := db.Table("users").Where("id = ?", c.MustGet("auth").(authContext).UserID).Update("name", input.Name).Error; err != nil {
+		identity := c.MustGet("auth").(authContext)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := lockCategoryChanges(tx, identity.UserID, identity.SessionID); err != nil {
+				return err
+			}
+			return tx.Table("users").Where("id = ?", identity.UserID).Update("name", input.Name).Error
+		})
+		if err != nil {
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not save name"})
 			return
 		}
@@ -56,8 +67,17 @@ func registerProfileRoutes(r *gin.Engine, db *gorm.DB, origin string) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid currency, locale or transaction entry default"})
 			return
 		}
-		result := db.Table("users").Where("id = ?", c.MustGet("auth").(authContext).UserID).Updates(map[string]interface{}{"currency": input.Currency, "locale": input.Locale, "opening_balance": *input.OpeningBalance, "transaction_entry_default": input.TransactionEntryDefault})
-		if result.Error != nil {
+		identity := c.MustGet("auth").(authContext)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := lockCategoryChanges(tx, identity.UserID, identity.SessionID); err != nil {
+				return err
+			}
+			return tx.Table("users").Where("id = ?", identity.UserID).Updates(map[string]interface{}{"currency": input.Currency, "locale": input.Locale, "opening_balance": *input.OpeningBalance, "transaction_entry_default": input.TransactionEntryDefault}).Error
+		})
+		if err != nil {
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not save settings"})
 			return
 		}

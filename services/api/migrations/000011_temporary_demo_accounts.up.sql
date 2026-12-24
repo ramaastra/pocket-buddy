@@ -32,10 +32,15 @@ CREATE TABLE demo_usage (
     category_creations INTEGER NOT NULL DEFAULT 0 CHECK (category_creations >= 0),
     budget_creations INTEGER NOT NULL DEFAULT 0 CHECK (budget_creations >= 0),
     recurring_creations INTEGER NOT NULL DEFAULT 0 CHECK (recurring_creations >= 0),
-    occurrence_creations INTEGER NOT NULL DEFAULT 0 CHECK (occurrence_creations >= 0),
-    reset_window_started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    reset_count INTEGER NOT NULL DEFAULT 0 CHECK (reset_count >= 0)
+    occurrence_creations INTEGER NOT NULL DEFAULT 0 CHECK (occurrence_creations >= 0)
 );
+
+CREATE TABLE demo_reset_events (
+    id BIGSERIAL PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    reset_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX demo_reset_events_window_idx ON demo_reset_events(user_id, reset_at DESC);
 
 CREATE TABLE demo_limits (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),

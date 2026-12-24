@@ -58,9 +58,6 @@ type Transaction struct {
 
 func main() {
 	if os.Getenv("APP_ENV") == "production" {
-		if _, err := uuid.Parse(strings.TrimSpace(os.Getenv("LEGACY_SHARED_DEMO_USER_ID"))); err != nil {
-			log.Fatal("production requires the verified UUID of the legacy shared demo account for exact retirement")
-		}
 		if !strings.HasPrefix(env("WEB_ORIGIN", ""), "https://") || env("COOKIE_SECURE", "") != "true" {
 			log.Fatal("production requires an HTTPS WEB_ORIGIN and COOKIE_SECURE=true")
 		}
@@ -80,7 +77,7 @@ func main() {
 		log.Fatal("database migration failed")
 	}
 	if os.Getenv("APP_ENV") == "production" {
-		if err := retireLegacyDemoAccount(db, strings.TrimSpace(os.Getenv("LEGACY_SHARED_DEMO_USER_ID"))); err != nil {
+		if err := retireLegacyDemoFromEnvironment(db); err != nil {
 			log.Fatal("legacy shared demo retirement failed")
 		}
 	}
@@ -91,6 +88,11 @@ func main() {
 	if err := configureDemoLimits(db, limits); err != nil {
 		log.Fatal("demo limits could not be configured")
 	}
+	lifecycleSettings, err := readDemoLifecycleSettings()
+	if err != nil {
+		log.Fatal("demo lifecycle configuration is invalid")
+	}
+	applyDemoLifecycleSettings(lifecycleSettings)
 	if !demoEnabled() {
 		if err := revokeAllDemoSessions(db); err != nil {
 			log.Fatal("demo access disablement failed")
@@ -128,7 +130,7 @@ func main() {
 	webOrigin := env("WEB_ORIGIN", "http://localhost:3000")
 	secureCookies := env("COOKIE_SECURE", fmt.Sprintf("%t", strings.HasPrefix(webOrigin, "https://"))) == "true"
 	registerAuthRoutes(r, db, webOrigin, secureCookies, publicRegistrationEnabled(), limits)
-	registerProfileRoutes(r, db, webOrigin)
+	registerProfileRoutes(r, db, webOrigin, secureCookies)
 	if err := r.Run(":" + env("PORT", "8080")); err != nil {
 		log.Fatal(err)
 	}

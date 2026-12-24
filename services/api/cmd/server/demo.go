@@ -17,12 +17,59 @@ import (
 )
 
 const (
-	demoInactivity            = 30 * time.Minute
-	demoLifetime              = 24 * time.Hour
-	demoActivityWriteInterval = time.Minute
-	demoCleanupInterval       = time.Hour
-	demoCleanupBatchSize      = 25
+	defaultDemoInactivity            = 30 * time.Minute
+	defaultDemoLifetime              = 24 * time.Hour
+	defaultDemoActivityWriteInterval = time.Minute
+	defaultDemoCleanupInterval       = time.Hour
+	demoCleanupBatchSize             = 25
 )
+
+var (
+	demoInactivity            = defaultDemoInactivity
+	demoLifetime              = defaultDemoLifetime
+	demoActivityWriteInterval = defaultDemoActivityWriteInterval
+	demoCleanupInterval       = defaultDemoCleanupInterval
+)
+
+type demoLifecycleSettings struct {
+	Inactivity time.Duration
+	Lifetime   time.Duration
+	Coalescing time.Duration
+	Cleanup    time.Duration
+}
+
+func readDemoLifecycleSettings() (demoLifecycleSettings, error) {
+	settings := demoLifecycleSettings{defaultDemoInactivity, defaultDemoLifetime, defaultDemoActivityWriteInterval, defaultDemoCleanupInterval}
+	values := []struct {
+		name string
+		to   *time.Duration
+	}{
+		{"DEMO_INACTIVITY_TIMEOUT", &settings.Inactivity},
+		{"DEMO_MAX_LIFETIME", &settings.Lifetime},
+		{"DEMO_ACTIVITY_PERSIST_INTERVAL", &settings.Coalescing},
+		{"DEMO_CLEANUP_INTERVAL", &settings.Cleanup},
+	}
+	for _, item := range values {
+		if raw := strings.TrimSpace(os.Getenv(item.name)); raw != "" {
+			duration, err := time.ParseDuration(raw)
+			if err != nil || duration <= 0 {
+				return demoLifecycleSettings{}, fmt.Errorf("%s must be a positive duration", item.name)
+			}
+			*item.to = duration
+		}
+	}
+	if settings.Inactivity > defaultDemoInactivity || settings.Lifetime > defaultDemoLifetime || settings.Inactivity > settings.Lifetime || settings.Coalescing > defaultDemoActivityWriteInterval || settings.Coalescing > settings.Inactivity || settings.Cleanup > defaultDemoCleanupInterval {
+		return demoLifecycleSettings{}, errors.New("demo lifecycle configuration exceeds an approved security boundary")
+	}
+	return settings, nil
+}
+
+func applyDemoLifecycleSettings(settings demoLifecycleSettings) {
+	demoInactivity = settings.Inactivity
+	demoLifetime = settings.Lifetime
+	demoActivityWriteInterval = settings.Coalescing
+	demoCleanupInterval = settings.Cleanup
+}
 
 type demoLimits struct {
 	Active        int
@@ -73,7 +120,8 @@ func demoEnabled() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("DEMO_ENABLED")), "true")
 }
 
-func demoLifecycle(db *gorm.DB) gin.HandlerFunc {
+func demoLifecycle(db *gorm.DB, secureConfig ...bool) gin.HandlerFunc {
+	secure := len(secureConfig) > 0 && secureConfig[0]
 	return func(c *gin.Context) {
 		identity, ok := c.Get("auth")
 		if ok {
@@ -96,12 +144,38 @@ func demoLifecycle(db *gorm.DB) gin.HandlerFunc {
 				}
 				var valid bool
 				now := time.Now().UTC()
-				if err := db.Raw("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.account_type='demo' AND u.demo_revoked_at IS NULL AND u.demo_expires_at>? AND u.demo_idle_expires_at>? AND u.deleted_at IS NULL AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.user_id=u.id AND s.expires_at>?))", a.UserID, now, now, a.SessionID, now).Scan(&valid).Error; err != nil || !valid {
+				if err := db.Raw("SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.account_type='demo' AND u.demo_revoked_at IS NULL AND u.demo_expires_at>? AND u.demo_idle_expires_at>? AND u.deleted_at IS NULL AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.user_id=u.id AND s.expires_at>?))", a.UserID, now, now, a.SessionID, now).Scan(&valid).Error; err != nil {
+					slogDemo("demo.session", "validation_unavailable", c.GetString("request_id"), a.UserID)
+					c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "Demo session validation is temporarily unavailable", "code": "demo_unavailable"})
+					return
+				}
+				if !valid {
 					slogDemo("demo.session", "expired_or_revoked", c.GetString("request_id"), a.UserID)
+					clearAuthCookies(c, secure)
 					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "This demo session has expired", "code": "demo_expired"})
 					return
 				}
+				tracksActivity := qualifyingDemoActivity(c)
+				if tracksActivity && a.DemoExpiresAt != nil {
+					if rawToken, tokenErr := c.Cookie(sessionCookieName); tokenErr == nil {
+						if rawCSRF, csrfErr := c.Cookie(csrfCookieName); csrfErr == nil {
+							cookieExpiry := minTime(now.Add(demoInactivity), *a.DemoExpiresAt)
+							setAuthCookies(c, rawToken, rawCSRF, secure, cookieExpiry.Sub(now))
+						}
+					}
+				}
 				c.Next()
+				if c.Writer.Status() < http.StatusBadRequest && tracksActivity && a.DemoExpiresAt != nil {
+					activityAt := time.Now().UTC()
+					idle := minTime(activityAt.Add(demoInactivity), *a.DemoExpiresAt)
+					if err := persistDemoActivity(db, a.UserID, a.SessionID, activityAt, idle); err != nil {
+						if errors.Is(err, errDemoExpired) {
+							slogDemo("demo.session", "activity_rejected_after_revocation", c.GetString("request_id"), a.UserID)
+						} else {
+							slogDemo("demo.session", "activity_persistence_unavailable", c.GetString("request_id"), a.UserID)
+						}
+					}
+				}
 				if c.Request.Method == http.MethodPost || c.Request.Method == http.MethodPut || c.Request.Method == http.MethodPatch || c.Request.Method == http.MethodDelete {
 					route := c.FullPath()
 					if route != "/api/auth/logout" && route != "/api/auth/demo/reset" {
@@ -124,7 +198,7 @@ func persistDemoActivity(db *gorm.DB, userID, sessionID string, now, idle time.T
 		if lockedID == "" {
 			return errDemoExpired
 		}
-		result := tx.Exec("UPDATE sessions SET expires_at=?,last_activity_at=? WHERE id=? AND user_id=? AND last_activity_at<=?", idle, now, sessionID, userID, now.Add(-demoActivityWriteInterval))
+		result := tx.Exec("UPDATE sessions SET expires_at=?,last_activity_at=? WHERE id=? AND user_id=? AND expires_at>? AND last_activity_at<=?", idle, now, sessionID, userID, now, now.Add(-demoActivityWriteInterval))
 		if result.Error != nil {
 			return result.Error
 		}
@@ -365,29 +439,38 @@ func slogDemoWith(event, reason, requestID, accountID string, extra ...any) {
 
 // retireLegacyDemoAccount targets only the owner-verified UUID and preserves
 // its records. It never discovers or matches an account by email.
-func retireLegacyDemoAccount(db *gorm.DB, userID string) error {
+func retireLegacyDemoAccountVerified(db *gorm.DB, userID, expectedEmail string) error {
 	if _, err := uuid.Parse(userID); err != nil {
 		return errors.New("legacy shared demo UUID is invalid")
+	}
+	if strings.TrimSpace(expectedEmail) == "" || !strings.Contains(expectedEmail, "@") {
+		return errors.New("verified legacy shared demo email marker is required")
 	}
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		var alreadyRetired bool
 		if err := tx.Raw("SELECT EXISTS(SELECT 1 FROM retired_shared_demo_accounts WHERE user_id=?)", userID).Scan(&alreadyRetired).Error; err != nil {
 			return err
 		}
-		var accountType string
-		accountErr := tx.Table("users").Select("account_type").Where("id=?", userID).Take(&accountType).Error
+		var account struct {
+			Type  string `gorm:"column:account_type"`
+			Email string `gorm:"column:email"`
+		}
+		accountErr := tx.Table("users").Select("account_type,email").Where("id=?", userID).Take(&account).Error
 		if errors.Is(accountErr, gorm.ErrRecordNotFound) && alreadyRetired {
 			return nil
 		}
 		if accountErr != nil {
 			return errors.New("verified legacy shared demo account was not found")
 		}
-		if accountType == "registered" {
+		if account.Type == "registered" {
+			if !strings.EqualFold(strings.TrimSpace(account.Email), strings.TrimSpace(expectedEmail)) {
+				return errors.New("legacy UUID and independently verified identity marker do not match")
+			}
 			now := time.Now().UTC()
-			if err := tx.Exec("UPDATE users SET account_type='retired_demo',demo_expires_at=NULL,demo_idle_expires_at=NULL,demo_revoked_at=COALESCE(demo_revoked_at,?),password_hash=?,email_verified_at=NULL,deleted_at=COALESCE(deleted_at,?),updated_at=? WHERE id=? AND account_type='registered'", now, pendingPasswordHash, now, now, userID).Error; err != nil {
+			if err := tx.Exec("UPDATE users SET account_type='retired_demo',demo_expires_at=NULL,demo_idle_expires_at=NULL,demo_revoked_at=COALESCE(demo_revoked_at,?),password_hash=?,email_verified_at=NULL,deleted_at=COALESCE(deleted_at,?),updated_at=? WHERE id=? AND account_type='registered' AND lower(email)=lower(?)", now, pendingPasswordHash, now, now, userID, strings.TrimSpace(expectedEmail)).Error; err != nil {
 				return err
 			}
-		} else if accountType != "retired_demo" {
+		} else if account.Type != "retired_demo" || !alreadyRetired {
 			return errors.New("configured legacy account is not a registered or already-retired account")
 		}
 		if err := tx.Exec("INSERT INTO retired_shared_demo_accounts(user_id) VALUES (?) ON CONFLICT (user_id) DO NOTHING", userID).Error; err != nil {
@@ -405,6 +488,46 @@ func retireLegacyDemoAccount(db *gorm.DB, userID string) error {
 	}
 	slogDemo("demo.legacy_retirement", "account_revoked_and_preserved", "", userID)
 	return nil
+}
+
+type legacyDemoRetirementConfig struct {
+	Mode          string
+	UserID        string
+	ExpectedEmail string
+}
+
+func readLegacyDemoRetirementConfig() (legacyDemoRetirementConfig, error) {
+	config := legacyDemoRetirementConfig{
+		Mode:          strings.TrimSpace(os.Getenv("LEGACY_SHARED_DEMO_RETIREMENT")),
+		UserID:        strings.TrimSpace(os.Getenv("LEGACY_SHARED_DEMO_USER_ID")),
+		ExpectedEmail: strings.TrimSpace(os.Getenv("LEGACY_SHARED_DEMO_EXPECTED_EMAIL")),
+	}
+	switch config.Mode {
+	case "required":
+		if _, err := uuid.Parse(config.UserID); err != nil || config.ExpectedEmail == "" || !strings.Contains(config.ExpectedEmail, "@") {
+			return legacyDemoRetirementConfig{}, errors.New("required legacy retirement needs a valid UUID and privately verified identity marker")
+		}
+		return config, nil
+	case "not_present":
+		if config.UserID != "" || config.ExpectedEmail != "" {
+			return legacyDemoRetirementConfig{}, errors.New("not_present legacy retirement mode cannot include account identity values")
+		}
+		return config, nil
+	default:
+		return legacyDemoRetirementConfig{}, errors.New("production must explicitly set legacy retirement mode to required or not_present")
+	}
+}
+
+func retireLegacyDemoFromEnvironment(db *gorm.DB) error {
+	config, err := readLegacyDemoRetirementConfig()
+	if err != nil {
+		return err
+	}
+	if config.Mode == "not_present" {
+		slog.Info("legacy shared demo retirement explicitly attested not present")
+		return nil
+	}
+	return retireLegacyDemoAccountVerified(db, config.UserID, config.ExpectedEmail)
 }
 
 func revokeAllDemoSessions(db *gorm.DB) error {
@@ -450,7 +573,8 @@ func startDemoCleanup(db *gorm.DB) {
 	}()
 }
 
-func demoReset(db *gorm.DB, limits demoLimits) gin.HandlerFunc {
+func demoReset(db *gorm.DB, limits demoLimits, secureConfig ...bool) gin.HandlerFunc {
+	secure := len(secureConfig) > 0 && secureConfig[0]
 	return func(c *gin.Context) {
 		identity := c.MustGet("auth").(authContext)
 		if identity.AccountType != "demo" {
@@ -476,22 +600,24 @@ func demoReset(db *gorm.DB, limits demoLimits) gin.HandlerFunc {
 			if account.Expires.IsZero() || account.Expires.Before(now) || account.Idle.Before(now) || account.Revoked != nil {
 				return errDemoExpired
 			}
-			if err := tx.Exec("INSERT INTO demo_usage(user_id) VALUES (?) ON CONFLICT DO NOTHING", identity.UserID).Error; err != nil {
+			var liveSessionID string
+			if err := tx.Raw("SELECT id FROM sessions WHERE id=? AND user_id=? AND expires_at>? FOR UPDATE", identity.SessionID, identity.UserID, now).Scan(&liveSessionID).Error; err != nil {
 				return err
 			}
-			var started time.Time
-			var count int
-			if err := tx.Raw("SELECT reset_window_started_at,reset_count FROM demo_usage WHERE user_id=? FOR UPDATE", identity.UserID).Row().Scan(&started, &count); err != nil {
+			if liveSessionID == "" {
+				return errDemoExpired
+			}
+			if err := tx.Exec("DELETE FROM demo_reset_events WHERE user_id=? AND reset_at<=?", identity.UserID, now.Add(-time.Hour)).Error; err != nil {
 				return err
 			}
-			if now.Sub(started) >= time.Hour {
-				started = now
-				count = 0
+			var count int64
+			if err := tx.Table("demo_reset_events").Where("user_id=? AND reset_at>?", identity.UserID, now.Add(-time.Hour)).Count(&count).Error; err != nil {
+				return err
 			}
-			if count >= limits.ResetsPerHour {
+			if count >= int64(limits.ResetsPerHour) {
 				return errDemoResetLimit
 			}
-			if err := tx.Exec("UPDATE demo_usage SET reset_window_started_at=?,reset_count=? WHERE user_id=?", started, count+1, identity.UserID).Error; err != nil {
+			if err := tx.Exec("INSERT INTO demo_reset_events(user_id,reset_at) VALUES (?,?)", identity.UserID, now).Error; err != nil {
 				return err
 			}
 			for _, table := range []string{"recurring_occurrences", "recurring_transactions", "budgets", "transactions", "categories"} {
@@ -500,8 +626,12 @@ func demoReset(db *gorm.DB, limits demoLimits) gin.HandlerFunc {
 				}
 			}
 			idle := minTime(now.Add(demoInactivity), expires)
-			if err := tx.Exec("UPDATE sessions SET expires_at=?,last_activity_at=? WHERE id=? AND user_id=?", idle, now, identity.SessionID, identity.UserID).Error; err != nil {
-				return err
+			result := tx.Exec("UPDATE sessions SET expires_at=?,last_activity_at=? WHERE id=? AND user_id=? AND expires_at>?", idle, now, identity.SessionID, identity.UserID, now)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return errDemoExpired
 			}
 			if err := tx.Exec("UPDATE users SET demo_idle_expires_at=?,updated_at=? WHERE id=?", idle, now, identity.UserID).Error; err != nil {
 				return err
@@ -527,12 +657,11 @@ func demoReset(db *gorm.DB, limits demoLimits) gin.HandlerFunc {
 			c.JSON(500, gin.H{"error": "Could not reset demo data", "code": "demo_unavailable"})
 			return
 		}
-		secure := strings.EqualFold(os.Getenv("COOKIE_SECURE"), "true")
 		if token, cookieErr := c.Cookie(sessionCookieName); cookieErr == nil {
-			c.SetCookie(sessionCookieName, token, int(demoInactivity.Seconds()), "/", "", secure, true)
-		}
-		if csrf, cookieErr := c.Cookie(csrfCookieName); cookieErr == nil {
-			c.SetCookie(csrfCookieName, csrf, int(demoInactivity.Seconds()), "/", "", secure, false)
+			if csrf, csrfErr := c.Cookie(csrfCookieName); csrfErr == nil {
+				now := time.Now().UTC()
+				setAuthCookies(c, token, csrf, secure, minTime(now.Add(demoInactivity), expires).Sub(now))
+			}
 		}
 		slogDemo("demo.reset", "success", c.GetString("request_id"), identity.UserID)
 		c.JSON(200, gin.H{"expiresAt": expires, "message": "Demo data reset"})

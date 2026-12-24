@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -61,6 +62,262 @@ func TestDemoLimitConfigurationDefaultsAndRejectsInvalid(t *testing.T) {
 	}
 }
 
+func TestDemoLifecycleSettingsDefaultsAndRejectsUnsafeValues(t *testing.T) {
+	names := []string{"DEMO_INACTIVITY_TIMEOUT", "DEMO_MAX_LIFETIME", "DEMO_ACTIVITY_PERSIST_INTERVAL", "DEMO_CLEANUP_INTERVAL"}
+	for _, name := range names {
+		t.Setenv(name, "")
+	}
+	settings, err := readDemoLifecycleSettings()
+	if err != nil || settings != (demoLifecycleSettings{30 * time.Minute, 24 * time.Hour, time.Minute, time.Hour}) {
+		t.Fatalf("unexpected lifecycle defaults: %+v err=%v", settings, err)
+	}
+	cases := []struct{ name, value string }{
+		{"DEMO_INACTIVITY_TIMEOUT", "31m"}, {"DEMO_MAX_LIFETIME", "25h"},
+		{"DEMO_ACTIVITY_PERSIST_INTERVAL", "61s"}, {"DEMO_CLEANUP_INTERVAL", "61m"},
+		{"DEMO_INACTIVITY_TIMEOUT", "0s"}, {"DEMO_MAX_LIFETIME", "bad"},
+	}
+	for _, test := range cases {
+		t.Setenv(test.name, test.value)
+		if _, err := readDemoLifecycleSettings(); err == nil {
+			t.Errorf("unsafe %s=%q was accepted", test.name, test.value)
+		}
+		t.Setenv(test.name, "")
+	}
+}
+
+func TestLegacyRetirementConfigurationRequiresExplicitModeAndCorroboration(t *testing.T) {
+	t.Setenv("LEGACY_SHARED_DEMO_RETIREMENT", "")
+	t.Setenv("LEGACY_SHARED_DEMO_USER_ID", "")
+	t.Setenv("LEGACY_SHARED_DEMO_EXPECTED_EMAIL", "")
+	if _, err := readLegacyDemoRetirementConfig(); err == nil {
+		t.Fatal("missing legacy retirement mode must fail closed")
+	}
+	t.Setenv("LEGACY_SHARED_DEMO_RETIREMENT", "not_present")
+	if _, err := readLegacyDemoRetirementConfig(); err != nil {
+		t.Fatalf("explicit no-legacy attestation rejected: %v", err)
+	}
+	t.Setenv("LEGACY_SHARED_DEMO_USER_ID", uuid.NewString())
+	if _, err := readLegacyDemoRetirementConfig(); err == nil {
+		t.Fatal("not_present mode must reject identity values")
+	}
+	t.Setenv("LEGACY_SHARED_DEMO_RETIREMENT", "required")
+	if _, err := readLegacyDemoRetirementConfig(); err == nil {
+		t.Fatal("required mode must require an identity marker")
+	}
+	t.Setenv("LEGACY_SHARED_DEMO_EXPECTED_EMAIL", "legacy@example.test")
+	if _, err := readLegacyDemoRetirementConfig(); err != nil {
+		t.Fatalf("verified retirement config rejected: %v", err)
+	}
+}
+
+func TestCookiePolicyAttributes(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		setAuthCookies(c, "synthetic-session", "synthetic-csrf", secure, 30*time.Minute)
+		cookies := w.Header().Values("Set-Cookie")
+		if len(cookies) != 2 {
+			t.Fatalf("secure=%t expected two cookies, got %d", secure, len(cookies))
+		}
+		session := cookies[0]
+		csrf := cookies[1]
+		for _, value := range []string{"Path=/", "Max-Age=1800", "SameSite=Strict", "HttpOnly"} {
+			if !strings.Contains(session, value) {
+				t.Errorf("session cookie missing %q: %s", value, session)
+			}
+		}
+		if secure != strings.Contains(csrf, "Secure") || strings.Contains(csrf, "HttpOnly") || !strings.Contains(csrf, "SameSite=Strict") || !strings.Contains(csrf, "Path=/") {
+			t.Errorf("CSRF cookie has inconsistent policy: %s", csrf)
+		}
+		if secure != strings.Contains(session, "Secure") || secure != strings.Contains(csrf, "Secure") {
+			t.Errorf("secure cookie policy mismatch secure=%t session=%s csrf=%s", secure, session, csrf)
+		}
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	clearAuthCookies(c, true)
+	for _, cookie := range w.Header().Values("Set-Cookie") {
+		if !strings.Contains(cookie, "Max-Age=0") || !strings.Contains(cookie, "SameSite=Strict") || !strings.Contains(cookie, "Secure") {
+			t.Errorf("clearing cookie did not retain the common secure policy: %s", cookie)
+		}
+	}
+}
+
+func TestAuthenticationDatabaseOutageIsServiceUnavailable(t *testing.T) {
+	db, err := gorm.Open(postgres.Open("postgres://synthetic:synthetic@127.0.0.1:1/pocket_buddy_test?sslmode=disable"), &gorm.Config{DisableAutomaticPing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	r.Use(loadSession(db, true))
+	r.GET("/protected", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "synthetic-token"})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "auth_unavailable") {
+		t.Fatalf("database outage was misclassified: status=%d body=%s", w.Code, w.Body.String())
+	}
+	t.Setenv("DEMO_ENABLED", "true")
+	demo := gin.New()
+	demo.Use(func(c *gin.Context) {
+		deadline := time.Now().UTC().Add(time.Hour)
+		c.Set("auth", authContext{UserID: uuid.NewString(), AccountType: "demo", SessionID: uuid.NewString(), DemoExpiresAt: &deadline})
+		c.Next()
+	}, demoLifecycle(db, true))
+	demo.GET("/protected", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	w = httptest.NewRecorder()
+	demo.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/protected", nil))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "demo_unavailable") {
+		t.Fatalf("lifecycle database outage was misclassified: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestDemoActivityPersistsOnlyAfterSuccessfulAuthorizedMutation(t *testing.T) {
+	dsn := testDatabaseURL(t)
+	if err := runMigrations(dsn); err != nil {
+		t.Fatal(err)
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	t.Setenv("DEMO_ENABLED", "true")
+	limits := demoLimits{Active: 25, Daily: 100, Retained: 150, Transactions: 100, Categories: 30, Budgets: 20, Recurring: 20, Occurrences: 100, ResetsPerHour: 3, PerIPPerHour: 5}
+	provisioned := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(provisioned)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/auth/demo", nil)
+	if err := provisionDemo(db, c, true, limits); err != nil {
+		t.Fatal(err)
+	}
+	cookies := provisioned.Result().Cookies()
+	var sessionCookie, csrfCookie *http.Cookie
+	for _, cookie := range cookies {
+		if cookie.Name == sessionCookieName {
+			sessionCookie = cookie
+		}
+		if cookie.Name == csrfCookieName {
+			csrfCookie = cookie
+		}
+	}
+	if sessionCookie == nil || csrfCookie == nil {
+		t.Fatal("provisioning did not set both auth cookies")
+	}
+	var userID, sessionID string
+	if err := db.Table("sessions").Select("user_id").Where("token_hash=?", secretHash(sessionCookie.Value)).Take(&userID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Table("sessions").Select("id").Where("token_hash=?", secretHash(sessionCookie.Value)).Take(&sessionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Exec("DELETE FROM users WHERE id=?", userID).Error }()
+	prior := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
+	if err := db.Exec("UPDATE sessions SET last_activity_at=? WHERE id=?", prior, sessionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE users SET demo_idle_expires_at=? WHERE id=?", time.Now().UTC().Add(20*time.Minute), userID).Error; err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	r.Use(loadSession(db, true), demoLifecycle(db, true))
+	r.POST("/api/test-write", requireOrigin("http://web.test"), requireCSRF(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	r.GET("/api/test-poll", func(c *gin.Context) { c.Status(http.StatusOK) })
+	request := func(method, path, csrf string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, nil)
+		req.AddCookie(sessionCookie)
+		req.AddCookie(csrfCookie)
+		if method != http.MethodGet {
+			req.Header.Set("Origin", "http://web.test")
+		}
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		r.ServeHTTP(w, req)
+		return w
+	}
+	if w := request(http.MethodPost, "/api/test-write", ""); w.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF status=%d", w.Code)
+	}
+	var current time.Time
+	readActivity := func() time.Time {
+		if err := db.Table("sessions").Select("last_activity_at").Where("id=?", sessionID).Scan(&current).Error; err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	if !readActivity().Equal(prior) {
+		t.Fatal("CSRF-rejected request extended demo activity")
+	}
+	if w := request(http.MethodGet, "/api/test-poll", ""); w.Code != http.StatusOK {
+		t.Fatalf("passive poll status=%d", w.Code)
+	}
+	if !readActivity().Equal(prior) {
+		t.Fatal("passive polling extended demo activity")
+	}
+	if w := request(http.MethodPost, "/api/unknown", csrfCookie.Value); w.Code != http.StatusNotFound {
+		t.Fatalf("invalid route status=%d", w.Code)
+	}
+	if !readActivity().Equal(prior) {
+		t.Fatal("invalid route extended demo activity")
+	}
+	w := request(http.MethodPost, "/api/test-write", csrfCookie.Value)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("valid mutation status=%d", w.Code)
+	}
+	if !readActivity().After(prior) {
+		t.Fatal("successful authorized mutation did not extend activity")
+	}
+	setCookies := w.Result().Cookies()
+	if len(setCookies) != 2 || !setCookies[0].Secure || !setCookies[0].HttpOnly || setCookies[0].SameSite != http.SameSiteStrictMode || !setCookies[1].Secure || setCookies[1].HttpOnly || setCookies[1].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("activity refresh cookie policy mismatch: %+v", setCookies)
+	}
+	resetWriter := httptest.NewRecorder()
+	resetCtx := gin.CreateTestContextOnly(resetWriter, r)
+	resetCtx.Request = httptest.NewRequest(http.MethodPost, "/api/auth/demo/reset", nil)
+	resetCtx.Request.AddCookie(sessionCookie)
+	resetCtx.Request.AddCookie(csrfCookie)
+	resetCtx.Set("auth", authContext{UserID: userID, SessionID: sessionID, AccountType: "demo"})
+	demoReset(db, limits, true)(resetCtx)
+	if resetWriter.Code != http.StatusOK {
+		t.Fatalf("reset status=%d body=%s", resetWriter.Code, resetWriter.Body.String())
+	}
+	resetCookies := resetWriter.Result().Cookies()
+	if len(resetCookies) != 2 || !resetCookies[0].Secure || !resetCookies[0].HttpOnly || resetCookies[0].SameSite != http.SameSiteStrictMode || !resetCookies[1].Secure || resetCookies[1].HttpOnly || resetCookies[1].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("reset cookie policy mismatch: %+v", resetCookies)
+	}
+	if err := db.Exec("UPDATE users SET demo_expires_at=? WHERE id=?", time.Now().UTC().Add(-time.Second), userID).Error; err != nil {
+		t.Fatal(err)
+	}
+	expired := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/test-poll", nil)
+	req.AddCookie(sessionCookie)
+	req.AddCookie(csrfCookie)
+	r.ServeHTTP(expired, req)
+	if expired.Code != http.StatusUnauthorized || !strings.Contains(expired.Body.String(), "demo_expired") {
+		t.Fatalf("expiry response status=%d body=%s", expired.Code, expired.Body.String())
+	}
+	expiredCookies := expired.Result().Cookies()
+	if len(expiredCookies) != 2 || !expiredCookies[0].Secure || !expiredCookies[0].HttpOnly || expiredCookies[0].SameSite != http.SameSiteStrictMode || !expiredCookies[1].Secure || expiredCookies[1].HttpOnly || expiredCookies[1].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expiry cookie clearing policy mismatch: %+v", expiredCookies)
+	}
+	logoutWriter := httptest.NewRecorder()
+	logoutCtx := gin.CreateTestContextOnly(logoutWriter, r)
+	logoutCtx.Request = httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	logoutCtx.Request.AddCookie(sessionCookie)
+	logoutCtx.Set("auth", authContext{UserID: userID, SessionID: sessionID, AccountType: "demo"})
+	logout(db, true)(logoutCtx)
+	logoutCookies := logoutWriter.Result().Cookies()
+	if len(logoutCookies) != 2 || !logoutCookies[0].Secure || !logoutCookies[0].HttpOnly || logoutCookies[0].SameSite != http.SameSiteStrictMode || !logoutCookies[1].Secure || logoutCookies[1].HttpOnly || logoutCookies[1].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("logout cookie clearing policy mismatch: %+v", logoutCookies)
+	}
+}
+
 func TestDemoActivityExcludesPassiveSessionAndRecurringSync(t *testing.T) {
 	for _, path := range []string{"/api/auth/me", "/api/recurring/sync", "/api/auth/logout"} {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -69,10 +326,35 @@ func TestDemoActivityExcludesPassiveSessionAndRecurringSync(t *testing.T) {
 			t.Errorf("%s must not extend a demo idle deadline", path)
 		}
 	}
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest("POST", "/api/transactions", nil)
-	if !qualifyingDemoActivity(c) {
-		t.Fatal("authenticated user activity should extend idle deadline")
+	r := gin.New()
+	r.POST("/api/transactions", func(c *gin.Context) {
+		if !qualifyingDemoActivity(c) {
+			c.Status(500)
+			return
+		}
+		c.Status(204)
+	})
+	r.GET("/api/transactions", func(c *gin.Context) {
+		if qualifyingDemoActivity(c) {
+			c.Status(500)
+			return
+		}
+		c.Status(200)
+	})
+	write := httptest.NewRecorder()
+	r.ServeHTTP(write, httptest.NewRequest("POST", "/api/transactions", nil))
+	if write.Code != 204 {
+		t.Fatal("successful authenticated mutation should qualify for activity persistence")
+	}
+	read := httptest.NewRecorder()
+	r.ServeHTTP(read, httptest.NewRequest("GET", "/api/transactions", nil))
+	if read.Code != 200 {
+		t.Fatal("passive read must not qualify for activity persistence")
+	}
+	unknown := httptest.NewRecorder()
+	r.ServeHTTP(unknown, httptest.NewRequest("POST", "/api/unknown", nil))
+	if unknown.Code != 404 {
+		t.Fatal("unmatched route unexpectedly reached activity handler")
 	}
 }
 
@@ -192,10 +474,28 @@ func TestDemoProvisioningCapacityAndResetIntegration(t *testing.T) {
 	if err := tx.Table("sessions").Select("last_activity_at").Where("id=?", currentSession.ID).Scan(&afterPersist).Error; err != nil {
 		t.Fatal(err)
 	}
-	if !afterPersist.Equal(base.Add(65 * time.Second)) {
+	if !afterPersist.Equal(base.Add(65 * time.Second).Truncate(time.Microsecond)) {
 		t.Fatal("demo activity did not persist after the coalescing interval")
 	}
 	resetCtx := gin.CreateTestContextOnly(httptest.NewRecorder(), engine)
+	resetCtx.Request = httptest.NewRequest(http.MethodPost, "/api/auth/demo/reset", nil)
+	resetCtx.Set("auth", authContext{UserID: created.User.ID, SessionID: currentSession.ID, AccountType: "demo"})
+	for _, age := range []time.Duration{30 * time.Minute, 20 * time.Minute, 10 * time.Minute} {
+		if err := tx.Exec("INSERT INTO demo_reset_events(user_id,reset_at) VALUES (?,?)", created.User.ID, time.Now().UTC().Add(-age)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	demoReset(tx, limits)(resetCtx)
+	if resetCtx.Writer.Status() != http.StatusTooManyRequests {
+		t.Fatalf("fourth reset in rolling hour status=%d, want 429", resetCtx.Writer.Status())
+	}
+	if err := tx.Exec("DELETE FROM demo_reset_events WHERE user_id=?", created.User.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Exec("INSERT INTO demo_reset_events(user_id,reset_at) VALUES (?,?),(?,?),(?,?)", created.User.ID, time.Now().UTC().Add(-61*time.Minute), created.User.ID, time.Now().UTC().Add(-2*time.Minute), created.User.ID, time.Now().UTC().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	resetCtx = gin.CreateTestContextOnly(httptest.NewRecorder(), engine)
 	resetCtx.Request = httptest.NewRequest(http.MethodPost, "/api/auth/demo/reset", nil)
 	resetCtx.Set("auth", authContext{UserID: created.User.ID, SessionID: currentSession.ID, AccountType: "demo"})
 	demoReset(tx, limits)(resetCtx)
@@ -297,7 +597,14 @@ func TestLegacyRetirementRevokesExactAccountAndPreservesRecords(t *testing.T) {
 	if _, _, err := newSession(tx, userID, time.Now().UTC().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := retireLegacyDemoAccount(tx, userID); err != nil {
+	if err := retireLegacyDemoAccountVerified(tx, userID, "wrong@example.test"); err == nil {
+		t.Fatal("incorrect identity marker must not retire a registered account")
+	}
+	var beforeRetirement string
+	if err := tx.Table("users").Select("account_type").Where("id=?", userID).Take(&beforeRetirement).Error; err != nil || beforeRetirement != "registered" {
+		t.Fatalf("mismatched retirement identity changed the account: %s err=%v", beforeRetirement, err)
+	}
+	if err := retireLegacyDemoAccountVerified(tx, userID, userID+"@example.test"); err != nil {
 		t.Fatal(err)
 	}
 	var accountType string
@@ -317,7 +624,7 @@ func TestLegacyRetirementRevokesExactAccountAndPreservesRecords(t *testing.T) {
 	if err := tx.Exec("DELETE FROM users WHERE id=?", userID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := retireLegacyDemoAccount(tx, userID); err != nil {
+	if err := retireLegacyDemoAccountVerified(tx, userID, userID+"@example.test"); err != nil {
 		t.Fatalf("retirement gate should remain idempotent after account purge: %v", err)
 	}
 }
@@ -385,5 +692,119 @@ func TestConcurrentDemoAdmissionRespectsGlobalActiveCap(t *testing.T) {
 	}
 	if successes != 1 {
 		t.Fatalf("global admission lock allowed %d accounts, want 1", successes)
+	}
+}
+
+func TestConcurrentDemoResetsRevokeStaleSessionsBeforeMutation(t *testing.T) {
+	dsn := testDatabaseURL(t)
+	if err := runMigrations(dsn); err != nil {
+		t.Fatal(err)
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	t.Setenv("DEMO_ENABLED", "true")
+	limits := demoLimits{Active: 25, Daily: 100, Retained: 150, Transactions: 100, Categories: 30, Budgets: 20, Recurring: 20, Occurrences: 100, ResetsPerHour: 3, PerIPPerHour: 5}
+	response := httptest.NewRecorder()
+	ctx, engine := gin.CreateTestContext(response)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/auth/demo", nil)
+	if err := provisionDemo(db, ctx, false, limits); err != nil || response.Code != http.StatusCreated {
+		t.Fatalf("provision failed: %v status=%d", err, response.Code)
+	}
+	var body struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	userID := body.User.ID
+	defer func() { _ = db.Exec("DELETE FROM users WHERE id=?", userID).Error }()
+	newSessionID := func() string {
+		token, _, err := newSession(db, userID, time.Now().UTC().Add(demoInactivity))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var id string
+		if err := db.Table("sessions").Select("id").Where("user_id=? AND token_hash=?", userID, secretHash(token)).Take(&id).Error; err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	sessionA, sessionB := newSessionID(), newSessionID()
+	type resetResult struct {
+		status  int
+		session string
+	}
+	start := make(chan struct{})
+	results := make(chan resetResult, 2)
+	for _, sessionID := range []string{sessionA, sessionB} {
+		go func(id string) {
+			w := httptest.NewRecorder()
+			c := gin.CreateTestContextOnly(w, engine)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/auth/demo/reset", nil)
+			c.Set("auth", authContext{UserID: userID, SessionID: id, AccountType: "demo"})
+			<-start
+			demoReset(db, limits)(c)
+			results <- resetResult{w.Code, id}
+		}(sessionID)
+	}
+	close(start)
+	r1, r2 := <-results, <-results
+	if !((r1.status == http.StatusOK && r2.status == http.StatusUnauthorized) || (r2.status == http.StatusOK && r1.status == http.StatusUnauthorized)) {
+		t.Fatalf("concurrent resets did not preserve exactly one authenticated session: %+v %+v", r1, r2)
+	}
+	winningSession := r1.session
+	if r1.status != http.StatusOK {
+		winningSession = r2.session
+	}
+	staleSession := r1.session
+	if staleSession == winningSession {
+		staleSession = r2.session
+	}
+	// Hold the account lock as reset would. The stale request waits, then must
+	// observe its session was revoked before it can insert a financial record.
+	resetLock := db.Begin()
+	if resetLock.Error != nil {
+		t.Fatal(resetLock.Error)
+	}
+	if err := resetLock.Raw("SELECT id FROM users WHERE id=? FOR UPDATE", userID).Scan(new(string)).Error; err != nil {
+		t.Fatal(err)
+	}
+	mutationResult := make(chan error, 1)
+	go func() {
+		mutationResult <- db.Transaction(func(tx *gorm.DB) error {
+			if err := lockCategoryChanges(tx, userID, staleSession); err != nil {
+				return err
+			}
+			return tx.Exec("INSERT INTO transactions(id,user_id,kind,amount,transaction_date) VALUES(?,?, 'expense',1,?)", uuid.NewString(), userID, time.Now().UTC()).Error
+		})
+	}()
+	time.Sleep(75 * time.Millisecond)
+	if err := resetLock.Exec("DELETE FROM sessions WHERE id=? AND user_id=?", staleSession, userID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := resetLock.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-mutationResult; !errors.Is(err, errDemoExpired) {
+		t.Fatalf("stale request was not rejected after acquiring account lock: %v", err)
+	}
+	var transactions int64
+	if err := db.Table("transactions").Where("user_id=?", userID).Count(&transactions).Error; err != nil {
+		t.Fatal(err)
+	}
+	if transactions != 10 {
+		t.Fatalf("stale request mutated the reset dataset: transactions=%d want seed count 10", transactions)
+	}
+	if _, _, err := newSession(db, userID, time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatal(err)
 	}
 }

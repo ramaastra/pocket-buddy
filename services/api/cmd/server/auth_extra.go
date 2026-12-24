@@ -387,7 +387,7 @@ func deleteAccount(db *gorm.DB, secure bool) gin.HandlerFunc {
 			return
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := lockCategoryChanges(tx, identity.UserID); err != nil {
+			if err := lockCategoryChanges(tx, identity.UserID, identity.SessionID); err != nil {
 				return err
 			}
 			now := time.Now().UTC()

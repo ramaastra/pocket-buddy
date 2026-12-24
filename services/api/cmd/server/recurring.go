@@ -130,12 +130,14 @@ func syncRecurring(db *gorm.DB) gin.HandlerFunc {
 		}
 		if err = db.Transaction(func(tx *gorm.DB) error {
 			user := c.MustGet("auth").(authContext).UserID
-			if err := lockCategoryChanges(tx, user); err != nil {
+			if err := lockCategoryChanges(tx, user, c.MustGet("auth").(authContext).SessionID); err != nil {
 				return err
 			}
 			return materializeRecurring(tx, user, date)
 		}); err != nil {
-			if writeDemoWriteError(c, err) { return }
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not update occurrences"})
 			return
 		}
@@ -179,7 +181,7 @@ func saveRecurring(db *gorm.DB, update bool) gin.HandlerFunc {
 			}
 		}
 		err = db.Transaction(func(tx *gorm.DB) error {
-			if err := lockCategoryChanges(tx, user); err != nil {
+			if err := lockCategoryChanges(tx, user, c.MustGet("auth").(authContext).SessionID); err != nil {
 				return err
 			}
 			if in.CategoryID != nil {
@@ -238,7 +240,9 @@ func saveRecurring(db *gorm.DB, update bool) gin.HandlerFunc {
 			return
 		}
 		if err != nil {
-			if writeDemoWriteError(c, err) { return }
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not save schedule"})
 			return
 		}
@@ -254,6 +258,9 @@ func deleteRecurring(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := lockCategoryChanges(tx, user, c.MustGet("auth").(authContext).SessionID); err != nil {
+				return err
+			}
 			now := time.Now().UTC()
 			result := tx.Table("recurring_transactions").Where("id = ? AND user_id = ? AND deleted_at IS NULL", id, user).Update("deleted_at", now)
 			if result.Error != nil {
@@ -269,6 +276,9 @@ func deleteRecurring(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		if err != nil {
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not delete schedule"})
 			return
 		}
@@ -304,7 +314,7 @@ func resolveOccurrence(db *gorm.DB, confirm bool) gin.HandlerFunc {
 			}
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := lockCategoryChanges(tx, user); err != nil {
+			if err := lockCategoryChanges(tx, user, c.MustGet("auth").(authContext).SessionID); err != nil {
 				return err
 			}
 			var row occurrenceRecord
@@ -340,7 +350,9 @@ func resolveOccurrence(db *gorm.DB, confirm bool) gin.HandlerFunc {
 			return
 		}
 		if err != nil {
-			if writeDemoWriteError(c, err) { return }
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not update occurrence"})
 			return
 		}

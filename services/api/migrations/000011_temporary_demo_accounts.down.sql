@@ -11,6 +11,7 @@ DROP TRIGGER IF EXISTS demo_category_mutation_lock ON categories;
 DROP TRIGGER IF EXISTS demo_transaction_mutation_lock ON transactions;
 DROP FUNCTION IF EXISTS serialize_demo_owner_mutation();
 DROP TABLE IF EXISTS demo_usage;
+DROP TABLE IF EXISTS demo_reset_events;
 DROP TABLE IF EXISTS demo_daily_provisions;
 DROP TABLE IF EXISTS retired_shared_demo_accounts;
 DROP TABLE IF EXISTS demo_limits;

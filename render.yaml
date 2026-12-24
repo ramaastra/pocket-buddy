@@ -33,3 +33,7 @@ services:
         value: "false"
       - key: LEGACY_SHARED_DEMO_USER_ID
         sync: false
+      - key: LEGACY_SHARED_DEMO_RETIREMENT
+        sync: false
+      - key: LEGACY_SHARED_DEMO_EXPECTED_EMAIL
+        sync: false
