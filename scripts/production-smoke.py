@@ -68,8 +68,9 @@ def frontend_get(
     deadline: float,
     attempts: int,
     interval_seconds: float,
+    expected_release_revision: str | None = None,
 ):
-    """Retry only bounded, read-only frontend GETs with transient failures."""
+    """Retry bounded, read-only frontend GETs until the expected release is served."""
     for attempt in range(attempts):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -81,7 +82,11 @@ def frontend_get(
                 raise
         else:
             if status not in TRANSIENT_FRONTEND_STATUSES:
-                return status, headers, body
+                if status != 200 or expected_release_revision is None:
+                    return status, headers, body
+                meta = re.search(rb'<meta\s+name="pocket-buddy-release"\s+content="([0-9a-f]{40})"', body)
+                if meta is not None and meta.group(1).decode() == expected_release_revision:
+                    return status, headers, body
             if attempt + 1 >= attempts or time.monotonic() >= deadline:
                 return status, headers, body
         sleep_for = min(interval_seconds, max(0, deadline - time.monotonic()))
@@ -193,7 +198,10 @@ def full_check(
 ) -> None:
     https = web_origin.startswith("https://")
     deadline = time.monotonic() + frontend_timeout
-    status, headers, html = frontend_get(f"{web_origin}/", request_timeout, deadline, frontend_attempts, frontend_interval)
+    status, headers, html = frontend_get(
+        f"{web_origin}/", request_timeout, deadline, frontend_attempts, frontend_interval,
+        expected_release_revision=release_revision,
+    )
     require(status == 200, f"frontend root returned HTTP {status}")
     require_security_headers(headers, "frontend root", https)
     meta = re.search(rb'<meta\s+name="pocket-buddy-release"\s+content="([0-9a-f]{40})"', html)
@@ -252,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--timeout-seconds must be between 1 and 1800")
     if not 1 <= args.request_timeout_seconds <= 30:
         parser.error("--request-timeout-seconds must be between 1 and 30")
-    if not 1 <= args.frontend_timeout_seconds <= 180 or not 1 <= args.frontend_attempts <= 5:
+    if not 1 <= args.frontend_timeout_seconds <= 180 or not 1 <= args.frontend_attempts <= 60:
         parser.error("frontend retry bounds are invalid")
     if not 0 <= args.frontend_interval_seconds <= 10:
         parser.error("--frontend-interval-seconds must be between 0 and 10")
