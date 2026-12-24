@@ -19,6 +19,12 @@ export const metadata: Metadata = {
   title: 'Pocket Buddy',
   description: 'Track income, expenses, and budgets.',
   other: { 'pocket-buddy-release': process.env.NEXT_PUBLIC_RELEASE_REVISION ?? 'unknown' },
+  icons: {
+    icon: [
+      { url: '/favicon.svg?v=1', type: 'image/svg+xml' },
+      { url: '/favicon-32.png?v=1', type: 'image/png', sizes: '32x32' },
+    ],
+  },
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
