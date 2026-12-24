@@ -49,7 +49,7 @@ The Go integration suite applies migrations to the disposable test database and 
 
 CI also runs `scripts/test-api-image.sh`. It builds the production API Dockerfile, creates a uniquely named database inside the existing disposable PostgreSQL service, starts the image against that database, then checks `/api/health` and `/api/live`. The script removes the temporary container, image, and database on exit. No production endpoint, credentials, or external service are used.
 
-CI runs mocked tests for `scripts/production-smoke.py`, validates workflow syntax with actionlint, and exercises encrypted PostgreSQL backup/restore with synthetic local records and an ephemeral GPG key. No production credentials, external endpoint, real mail provider, or retained artifact is used. The local backup test creates its own temporary API image/container and removes both disposable databases, the image, container, keyring, and encrypted dump.
+CI runs mocked tests for `scripts/production-smoke.py`, validates workflow syntax with actionlint, and exercises encrypted PostgreSQL backup/restore with synthetic registered and demo lifecycle records, sessions, quota state, and a retirement tombstone. The rehearsal restores to a disposable database, starts the API with demo disabled to revoke and reconcile restored demos, verifies registered-data integrity, then verifies an old demo session cannot revive after local re-enablement. An ephemeral GPG key is used. No production credentials, external endpoint, real mail provider, or retained artifact is used. The local backup test removes its temporary API containers/image, disposable databases, keyring, and encrypted dump.
 
 The Node `DEP0190` warning comes from upstream deployment tooling: OpenNext's `run-wrangler.js` invokes a package-manager child process with `shell: true` and escapes the generated arguments; Wrangler's bundled CLI also contains shell-based subprocess calls. Pocket Buddy application code does not spawn subprocesses. The build/deploy arguments come from repository-controlled configuration and workflow inputs, not request data, so this warning does not currently identify an application request-injection path. It remains an upstream toolchain warning; this change does not suppress it or upgrade unrelated tooling to hide it.
 
@@ -84,6 +84,10 @@ docker compose --env-file /dev/null down --volumes --remove-orphans
 ```
 
 The browser test does not exercise production email delivery. Production sender activation, inbox placement, link origin, and real delivery still need the separate owner-controlled production smoke test in [deployment.md](deployment.md).
+
+## Isolated demo lifecycle browser test
+
+With the same disposable local PostgreSQL and local API/frontend services above, enable `DEMO_ENABLED=true` only in the local test process and set a small `DEMO_MAX_TRANSACTIONS` value to exercise cumulative quota boundaries. Run `node scripts/test-demo-browser.mjs` with `COMPOSE_PROJECT_NAME` set to the isolated test project. The script opens separate temporary Chrome profiles and covers backend-controlled CTA visibility, one-click provisioning, account isolation, backend-backed mutation/reload, reset, quota exhaustion, receipt denial, expiry and notice, outage retry, disabled demo configuration, and legacy local-storage/credential-prefill absence. It deletes only synthetic demo rows in the named disposable test project.
 
 ## Required GitHub checks and branch protection
 

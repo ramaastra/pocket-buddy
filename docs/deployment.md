@@ -43,10 +43,10 @@ The browser uses relative `/api` requests in production. Cloudflare rewrites tho
    - `WEB_ORIGIN=https://pocketbuddy.ramaastra.workers.dev`
    - `MAIL_PROVIDER=brevo` (the Blueprint default)
    - `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, and `BREVO_SENDER_NAME` from the Brevo setup below
-   - `LEGACY_SHARED_DEMO_USER_ID` only after the owner has privately verified the exact legacy shared-account UUID. Startup retires that one account and preserves its records through the existing recovery period.
+   - `LEGACY_SHARED_DEMO_RETIREMENT=required` plus `LEGACY_SHARED_DEMO_USER_ID` and `LEGACY_SHARED_DEMO_EXPECTED_EMAIL` only after the owner privately verifies both identity markers. If the owner confirms no legacy account exists, use `LEGACY_SHARED_DEMO_RETIREMENT=not_present` and leave both identity fields unset. Missing or mismatched configuration fails startup.
    - `DEMO_ENABLED=false` (default; do not enable during rollout).
    - Optional `GEMINI_API_KEY` and `GEMINI_MODEL` only after deciding the privacy/terms trade-off
-3. Do not configure shared demo credentials. Before first deployment, verify the legacy account UUID through a trusted private administrative process; the API refuses production startup until `LEGACY_SHARED_DEMO_USER_ID` is configured. Startup applies migration 000011, then atomically marks only that exact account retired and soft-deleted, revokes its sessions/tokens, and preserves its financial rows under the normal recovery window.
+3. Do not configure shared demo credentials. Before first deployment, privately verify the legacy UUID and independent expected email marker, or explicitly attest that no account exists. Startup applies migration 000011, then atomically matches both markers on that exact account, marks it retired and soft-deleted, revokes sessions/tokens, and preserves financial rows under the normal recovery window.
 4. Deploy and copy the `https://...onrender.com` URL. Confirm `/api/health` returns HTTP 200. Do not place credentials or account identifiers in repository files, URLs, or logs.
 
 The Docker image builds the API and runs it directly. Render's `PORT` is read by the server. Temporary demo access remains disabled unless `DEMO_ENABLED=true`; when disabled, startup durably revokes temporary demos. Account, transaction, and demo purge loops run while the instance is awake and once at startup; free-tier sleep can delay physical cleanup.
@@ -103,7 +103,10 @@ Production release sequencing, owner activation, smoke tests, manual recovery an
 | `GMAIL_CLIENT_SECRET` | Email enabled | OAuth client secret. Secret-store value. |
 | `GMAIL_REFRESH_TOKEN` | Email enabled | OAuth refresh token. Secret-store value. |
 | `DEMO_ENABLED` | Yes | `false` by default; only set `true` after all release and recovery prerequisites pass. |
-| `LEGACY_SHARED_DEMO_USER_ID` | Production prerequisite | Owner-verified exact UUID; startup revokes credentials/sessions and soft-deletes only this account. Never use email matching. |
+| `DEMO_INACTIVITY_TIMEOUT`, `DEMO_MAX_LIFETIME`, `DEMO_ACTIVITY_PERSIST_INTERVAL`, `DEMO_CLEANUP_INTERVAL` | Optional | Defaults are `30m`, `24h`, `1m`, and `60m`; positive Go duration values may be lowered but cannot exceed approved security ceilings. |
+| `LEGACY_SHARED_DEMO_RETIREMENT` | Production prerequisite | Explicit `required` or owner-attested `not_present`. |
+| `LEGACY_SHARED_DEMO_USER_ID` | Conditional production prerequisite | Exact privately verified UUID when mode is `required`; leave empty for `not_present`. |
+| `LEGACY_SHARED_DEMO_EXPECTED_EMAIL` | Conditional production prerequisite | Separately verified identity marker paired with the UUID; never used to select an account. |
 | `DEMO_MAX_*` | Optional | Positive-integer limits for active, daily, retained, and per-account resources; defaults are documented in [full-stack demo](full-stack-demo.md). |
 | `GEMINI_API_KEY` | Optional | Server-only Gemini key; omit to disable extraction. |
 | `GEMINI_MODEL` | Optional | Available Gemini model ID; current app fallback is `gemini-3.5-flash-lite`, verify availability before use. |
