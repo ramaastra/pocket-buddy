@@ -121,24 +121,16 @@ func TestValidateProductionMailConfig(t *testing.T) {
 	}
 }
 
-func TestSharedDemoBlocksWritesButAllowsPreviewAndLogout(t *testing.T) {
-	t.Setenv("DEMO_ACCOUNT_EMAIL", "demo@example.test")
-	for _, test := range []struct {
-		method, path string
-		want         int
-	}{
-		{http.MethodPost, "/api/transactions", http.StatusForbidden},
-		{http.MethodDelete, "/api/auth/account", http.StatusForbidden},
-		{http.MethodPost, "/api/transactions/extract", http.StatusNoContent},
-		{http.MethodPost, "/api/auth/logout", http.StatusNoContent},
-	} {
+func TestDemoCannotUseExternalExtractionOrAccountDeletion(t *testing.T) {
+	t.Setenv("DEMO_ENABLED", "true")
+	for _, path := range []string{"/api/transactions/extract", "/api/auth/account"} {
 		r := gin.New()
-		r.Use(func(c *gin.Context) { c.Set("auth", authContext{Email: "demo@example.test"}); c.Next() }, protectDemoWrites())
+		r.Use(func(c *gin.Context) { c.Set("auth", authContext{AccountType: "demo"}); c.Next() }, demoLifecycle(nil))
 		r.Any("/*path", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 		response := httptest.NewRecorder()
-		r.ServeHTTP(response, httptest.NewRequest(test.method, test.path, nil))
-		if response.Code != test.want {
-			t.Errorf("%s %s: got %d, want %d", test.method, test.path, response.Code, test.want)
+		r.ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, nil))
+		if response.Code != http.StatusForbidden && response.Code != http.StatusUnauthorized {
+			t.Errorf("POST %s: got %d, expected demo restriction", path, response.Code)
 		}
 	}
 }

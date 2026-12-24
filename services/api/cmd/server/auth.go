@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/mail"
@@ -26,11 +27,12 @@ const (
 )
 
 type authSession struct {
-	ID        string    `gorm:"type:uuid;primaryKey"`
-	UserID    string    `gorm:"type:uuid;not null"`
-	TokenHash string    `gorm:"not null;uniqueIndex"`
-	CSRFHash  string    `gorm:"not null"`
-	ExpiresAt time.Time `gorm:"not null"`
+	ID             string    `gorm:"type:uuid;primaryKey"`
+	UserID         string    `gorm:"type:uuid;not null"`
+	TokenHash      string    `gorm:"not null;uniqueIndex"`
+	CSRFHash       string    `gorm:"not null"`
+	ExpiresAt      time.Time `gorm:"not null"`
+	LastActivityAt time.Time `gorm:"not null"`
 }
 
 type authUser struct {
@@ -43,17 +45,32 @@ type authUser struct {
 	Locale                  string     `gorm:"not null"`
 	Opening                 int64      `gorm:"column:opening_balance;not null"`
 	TransactionEntryDefault string     `gorm:"column:transaction_entry_default;not null"`
+	AccountType             string     `gorm:"column:account_type;not null"`
+	DemoExpiresAt           *time.Time `gorm:"column:demo_expires_at"`
+	DemoIdleExpiresAt       *time.Time `gorm:"column:demo_idle_expires_at"`
+	DemoRevokedAt           *time.Time `gorm:"column:demo_revoked_at"`
 }
 
 type authContext struct {
-	UserID string
-	Email  string
-	Name   string
-	CSRF   string
+	UserID         string
+	Email          string
+	Name           string
+	CSRF           string
+	SessionID      string
+	LastActivityAt time.Time
+	AccountType    string
+	DemoExpiresAt  *time.Time
 }
 
-func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies bool, registrationEnabled bool) {
-	r.GET("/api/auth/config", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"publicRegistrationEnabled": registrationEnabled}) })
+func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies bool, registrationEnabled bool, configuredLimits ...demoLimits) {
+	limits := demoLimits{Active: 25, Daily: 100, Retained: 150, Transactions: 100, Categories: 30, Budgets: 20, Recurring: 20, Occurrences: 100, ResetsPerHour: 3, PerIPPerHour: 5}
+	if len(configuredLimits) > 0 {
+		limits = configuredLimits[0]
+	}
+	r.GET("/api/auth/config", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"publicRegistrationEnabled": registrationEnabled, "demoEnabled": demoEnabled(), "demoActivityIntervalMilliseconds": demoActivityWriteInterval.Milliseconds()})
+	})
+	r.POST("/api/auth/demo", requireOrigin(origin), demoCreationRateLimit(limits.PerIPPerHour), demoStart(db, secureCookies, limits))
 	r.POST("/api/auth/register", requireOrigin(origin), authRateLimit(), registerAccountWhenEnabled(db, origin, registrationEnabled))
 	r.POST("/api/auth/login", requireOrigin(origin), authRateLimit(), login(db, secureCookies, origin))
 	r.POST("/api/auth/verification/request", requireOrigin(origin), authRateLimit(), requestAuthToken(db, "verify", origin))
@@ -64,14 +81,20 @@ func registerAuthRoutes(r *gin.Engine, db *gorm.DB, origin string, secureCookies
 	r.POST("/api/auth/password-reset/confirm", requireOrigin(origin), authRateLimit(), confirmAuthToken(db, "reset"))
 
 	auth := r.Group("/api")
-	auth.Use(loadSession(db))
-	auth.Use(protectDemoWrites())
+	auth.Use(loadSession(db, secureCookies))
+	auth.Use(demoLifecycle(db, secureCookies))
 	auth.GET("/auth/me", func(c *gin.Context) {
 		identity := c.MustGet("auth").(authContext)
-		c.JSON(http.StatusOK, gin.H{"user": gin.H{"id": identity.UserID, "email": identity.Email, "name": identity.Name}, "csrfToken": identity.CSRF})
+		user := gin.H{"id": identity.UserID, "email": identity.Email, "name": identity.Name, "accountType": identity.AccountType}
+		if identity.AccountType == "demo" && identity.DemoExpiresAt != nil {
+			user["expiresAt"] = identity.DemoExpiresAt
+		}
+		c.JSON(http.StatusOK, gin.H{"user": user, "csrfToken": identity.CSRF})
 	})
 	auth.POST("/auth/logout", requireOrigin(origin), requireCSRF(), logout(db, secureCookies))
 	auth.DELETE("/auth/account", requireOrigin(origin), requireCSRF(), deleteAccount(db, secureCookies))
+	auth.POST("/auth/demo/reset", requireOrigin(origin), requireCSRF(), demoReset(db, limits, secureCookies))
+	auth.POST("/auth/demo/activity", requireOrigin(origin), requireCSRF(), demoUserActivity(db, secureCookies))
 
 	registerTransactionRoutes(auth, db, origin)
 	registerExtractionRoutes(auth, db, origin)
@@ -113,7 +136,7 @@ func registerAccount(db *gorm.DB, origin string) gin.HandlerFunc {
 			c.JSON(400, gin.H{"error": "Enter a valid email address"})
 			return
 		}
-		user := authUser{ID: uuid.NewString(), Email: input.Email, Name: input.Name, PasswordHash: pendingPasswordHash, Currency: "IDR", Locale: "en", Opening: 0, TransactionEntryDefault: "manual"}
+		user := authUser{ID: uuid.NewString(), Email: input.Email, Name: input.Name, PasswordHash: pendingPasswordHash, Currency: "IDR", Locale: "en", Opening: 0, TransactionEntryDefault: "manual", AccountType: "registered"}
 		result := db.Table("users").Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "email"}}, DoNothing: true}).Create(&user)
 		if result.Error != nil {
 			c.JSON(500, gin.H{"error": "Could not create account"})
@@ -144,7 +167,7 @@ func login(db *gorm.DB, secure bool, origin string) gin.HandlerFunc {
 			return
 		}
 		var user authUser
-		err := db.Table("users").Where("email = ? AND deleted_at IS NULL", strings.ToLower(strings.TrimSpace(input.Email))).Take(&user).Error
+		err := db.Table("users").Where("email = ? AND account_type = 'registered' AND deleted_at IS NULL", strings.ToLower(strings.TrimSpace(input.Email))).Take(&user).Error
 		encoded := dummyPasswordHash
 		if err == nil && user.EmailVerifiedAt != nil {
 			encoded = user.PasswordHash
@@ -166,7 +189,7 @@ func login(db *gorm.DB, secure bool, origin string) gin.HandlerFunc {
 	}
 }
 
-func loadSession(db *gorm.DB) gin.HandlerFunc {
+func loadSession(db *gorm.DB, secure bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		rawToken, err := c.Cookie(sessionCookieName)
 		if err != nil || rawToken == "" {
@@ -174,20 +197,45 @@ func loadSession(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		var result struct {
-			UserID    string
-			Email     string
-			Name      string
-			TokenHash string
-			CSRFHash  string
-			ExpiresAt time.Time
+			SessionID         string
+			UserID            string
+			Email             string
+			Name              string
+			TokenHash         string
+			CSRFHash          string
+			ExpiresAt         time.Time
+			LastActivityAt    time.Time
+			AccountType       string
+			DemoExpiresAt     *time.Time
+			DemoIdleExpiresAt *time.Time
+			DemoRevokedAt     *time.Time
 		}
-		err = db.Table("sessions").Select("sessions.user_id, users.email, users.name, sessions.token_hash, sessions.csrf_hash, sessions.expires_at").Joins("JOIN users ON users.id = sessions.user_id").Where("sessions.token_hash = ? AND sessions.expires_at > ? AND users.deleted_at IS NULL AND users.email_verified_at IS NOT NULL", secretHash(rawToken), time.Now().UTC()).Take(&result).Error
+		err = db.Table("sessions").Select("sessions.id AS session_id, sessions.user_id, users.email, users.name, sessions.token_hash, sessions.csrf_hash, sessions.expires_at, sessions.last_activity_at, users.account_type, users.demo_expires_at, users.demo_idle_expires_at, users.demo_revoked_at").Joins("JOIN users ON users.id = sessions.user_id").Where("sessions.token_hash = ? AND users.deleted_at IS NULL AND users.email_verified_at IS NOT NULL", secretHash(rawToken)).Take(&result).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Sign in required", "code": "auth_required"})
+			return
+		}
 		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "Authentication is temporarily unavailable", "code": "auth_unavailable"})
+			return
+		}
+		if result.AccountType != "registered" && result.AccountType != "demo" {
+			clearAuthCookies(c, secure)
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Sign in required", "code": "auth_required"})
+			return
+		}
+		now := time.Now().UTC()
+		if result.AccountType == "demo" && (result.DemoRevokedAt != nil || result.DemoExpiresAt == nil || !result.DemoExpiresAt.After(now) || result.DemoIdleExpiresAt == nil || !result.DemoIdleExpiresAt.After(now) || !result.ExpiresAt.After(now) || !demoEnabled()) {
+			clearAuthCookies(c, secure)
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "This demo session has expired", "code": "demo_expired"})
+			return
+		}
+		if result.AccountType != "demo" && !result.ExpiresAt.After(now) {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Sign in required"})
 			return
 		}
 		csrf, _ := c.Cookie(csrfCookieName)
-		c.Set("auth", authContext{UserID: result.UserID, Email: result.Email, Name: result.Name, CSRF: csrf})
+		c.Set("auth", authContext{UserID: result.UserID, Email: result.Email, Name: result.Name, CSRF: csrf, SessionID: result.SessionID, LastActivityAt: result.LastActivityAt, AccountType: result.AccountType, DemoExpiresAt: result.DemoExpiresAt})
 		c.Set("csrf_hash", result.CSRFHash)
 		c.Next()
 	}
@@ -195,8 +243,20 @@ func loadSession(db *gorm.DB) gin.HandlerFunc {
 
 func logout(db *gorm.DB, secure bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if token, err := c.Cookie(sessionCookieName); err == nil {
-			db.Table("sessions").Where("token_hash = ?", secretHash(token)).Delete(&authSession{})
+		if raw, err := c.Cookie(sessionCookieName); err == nil {
+			identity, _ := c.Get("auth")
+			if auth, ok := identity.(authContext); ok && auth.SessionID != "" {
+				_ = db.Transaction(func(tx *gorm.DB) error {
+					var locked string
+					if err := tx.Raw("SELECT id FROM users WHERE id=? FOR UPDATE", auth.UserID).Scan(&locked).Error; err != nil {
+						return err
+					}
+					if locked == "" {
+						return nil
+					}
+					return tx.Table("sessions").Where("id=? AND user_id=? AND token_hash=?", auth.SessionID, auth.UserID, secretHash(raw)).Delete(&authSession{}).Error
+				})
+			}
 		}
 		clearAuthCookies(c, secure)
 		c.Status(http.StatusNoContent)
@@ -232,22 +292,39 @@ func createSession(db *gorm.DB, userID string, c *gin.Context, secure bool) (str
 			return "", err
 		}
 	}
-	token, err := randomSecret()
+	token, csrf, err := newSession(db, userID, time.Now().UTC().Add(sessionDuration))
 	if err != nil {
 		return "", err
+	}
+	setAuthCookies(c, token, csrf, secure, sessionDuration)
+	return csrf, nil
+}
+
+func newSession(db *gorm.DB, userID string, expires time.Time) (string, string, error) {
+	token, err := randomSecret()
+	if err != nil {
+		return "", "", err
 	}
 	csrf, err := randomSecret()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	session := authSession{ID: uuid.NewString(), UserID: userID, TokenHash: secretHash(token), CSRFHash: secretHash(csrf), ExpiresAt: time.Now().UTC().Add(sessionDuration)}
+	now := time.Now().UTC()
+	session := authSession{ID: uuid.NewString(), UserID: userID, TokenHash: secretHash(token), CSRFHash: secretHash(csrf), ExpiresAt: expires, LastActivityAt: now}
 	if err := db.Table("sessions").Create(&session).Error; err != nil {
-		return "", err
+		return "", "", err
 	}
+	return token, csrf, nil
+}
+
+func setAuthCookies(c *gin.Context, token, csrf string, secure bool, duration time.Duration) {
 	c.SetSameSite(http.SameSiteStrictMode)
-	c.SetCookie(sessionCookieName, token, int(sessionDuration.Seconds()), "/", "", secure, true)
-	c.SetCookie(csrfCookieName, csrf, int(sessionDuration.Seconds()), "/", "", secure, false)
-	return csrf, nil
+	maxAge := int(duration.Seconds())
+	if maxAge < 1 {
+		maxAge = 1
+	}
+	c.SetCookie(sessionCookieName, token, maxAge, "/", "", secure, true)
+	c.SetCookie(csrfCookieName, csrf, maxAge, "/", "", secure, false)
 }
 
 func clearAuthCookies(c *gin.Context, secure bool) {

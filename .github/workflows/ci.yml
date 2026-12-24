@@ -29,6 +29,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Node.js
@@ -86,6 +87,9 @@ jobs:
         working-directory: services/api
         run: go test -count=1 ./...
 
+      - name: Rehearse upgrade from production schema version 10
+        run: scripts/test-demo-migration-upgrade.sh
+
       - name: Exercise encrypted PostgreSQL backup and isolated restore
         run: scripts/test-postgres-backup-restore.sh
 
@@ -109,6 +113,8 @@ jobs:
           DATABASE_URL: postgres://pocket_buddy:local_dev_only@127.0.0.1:5432/pocket_buddy?sslmode=disable
           WEB_ORIGIN: http://localhost:3000
           MAIL_PROVIDER: mailpit
+          DEMO_ENABLED: "true"
+          DEMO_MAX_TRANSACTIONS: "2"
           PORT: "8080"
         run: |
           "$RUNNER_TEMP/pocket-buddy-api" >"$RUNNER_TEMP/pocket-buddy-api.log" 2>&1 &
@@ -128,6 +134,12 @@ jobs:
         env:
           TEST_EMAIL: pocket-buddy-ci-${{ github.run_id }}-${{ github.run_attempt }}@example.test
         run: scripts/test-auth-browser.sh
+
+      - name: Run isolated demo browser lifecycle test
+        env:
+          WEB_ORIGIN: http://localhost:3000
+          API_ORIGIN: http://localhost:8080
+        run: node scripts/test-demo-browser.mjs
 
       - name: Stop isolated test services and remove their database volume
         if: always()

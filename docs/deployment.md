@@ -43,12 +43,13 @@ The browser uses relative `/api` requests in production. Cloudflare rewrites tho
    - `WEB_ORIGIN=https://pocketbuddy.ramaastra.workers.dev`
    - `MAIL_PROVIDER=brevo` (the Blueprint default)
    - `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, and `BREVO_SENDER_NAME` from the Brevo setup below
-   - `DEMO_ACCOUNT_EMAIL` and `DEMO_ACCOUNT_PASSWORD` (unique synthetic account credentials)
+   - `LEGACY_SHARED_DEMO_RETIREMENT=required` plus `LEGACY_SHARED_DEMO_USER_ID` and `LEGACY_SHARED_DEMO_EXPECTED_EMAIL` only after the owner privately verifies both identity markers. If the owner confirms no legacy account exists, use `LEGACY_SHARED_DEMO_RETIREMENT=not_present` and leave both identity fields unset. Missing or mismatched configuration fails startup.
+   - `DEMO_ENABLED=false` (default; do not enable during rollout).
    - Optional `GEMINI_API_KEY` and `GEMINI_MODEL` only after deciding the privacy/terms trade-off
-3. Generate a strong random demo password. The demo is shared and intentionally available to every visitor; its email/password are public in the sign-in UI. Use no personal or imported records. If the account already exists, startup does not reset its password or data.
-4. Deploy and copy the `https://...onrender.com` URL. Confirm `/api/health` returns HTTP 200. Do not place credentials in the URL or repository.
+3. Do not configure shared demo credentials. Before first deployment, privately verify the legacy UUID and independent expected email marker, or explicitly attest that no account exists. Startup applies migration 000011, then atomically matches both markers on that exact account, marks it retired and soft-deleted, revokes sessions/tokens, and preserves financial rows under the normal recovery window.
+4. Deploy and copy the `https://...onrender.com` URL. Confirm `/api/health` returns HTTP 200. Do not place credentials or account identifiers in repository files, URLs, or logs.
 
-The Docker image builds the API and runs it directly. Render's `PORT` is read by the server. Startup runs migrations and seeds only a previously absent demo account. Account/transaction purge loops run while the instance is awake and run once at startup; expired rows can therefore remain until the next start after a long sleep.
+The Docker image builds the API and runs it directly. Render's `PORT` is read by the server. Temporary demo access remains disabled unless `DEMO_ENABLED=true`; when disabled, startup durably revokes temporary demos. Account, transaction, and demo purge loops run while the instance is awake and once at startup; free-tier sleep can delay physical cleanup.
 
 ## 3. Set up transactional email (Brevo)
 
@@ -92,7 +93,7 @@ Production release sequencing, owner activation, smoke tests, manual recovery an
 | `DATABASE_URL` | Yes | Neon PostgreSQL URL, TLS required. API only. |
 | `WEB_ORIGIN` | Yes | Set to `https://pocketbuddy.ramaastra.workers.dev`; used for strict origin validation and email links. |
 | `COOKIE_SECURE` | Yes | Must be literal `true` in production. |
-| `PUBLIC_REGISTRATION_ENABLED` | Yes | Set `false` for the pilot. Only `true` (case-insensitive) enables new public registration. Unset defaults off in production and on outside production. Login, verification, reset, and demo access remain available when off. Changes take effect after the API restarts. |
+| `PUBLIC_REGISTRATION_ENABLED` | Yes | Set `false` for the pilot. Only `true` (case-insensitive) enables new public registration. Login, verification, reset, and demo availability remain independent. |
 | `MAIL_PROVIDER` | Yes | `brevo` (Blueprint default) or `gmail_api` in production; `mailpit` locally. |
 | `BREVO_API_KEY` | Brevo | Backend-only Brevo v3 API key. |
 | `BREVO_SENDER_EMAIL` | Brevo | Registered and verified Brevo sender email. |
@@ -101,8 +102,12 @@ Production release sequencing, owner activation, smoke tests, manual recovery an
 | `GMAIL_CLIENT_ID` | Email enabled | OAuth client ID. Secret-store value. |
 | `GMAIL_CLIENT_SECRET` | Email enabled | OAuth client secret. Secret-store value. |
 | `GMAIL_REFRESH_TOKEN` | Email enabled | OAuth refresh token. Secret-store value. |
-| `DEMO_ACCOUNT_EMAIL` | Yes | Public shared demo identity; use synthetic data only. |
-| `DEMO_ACCOUNT_PASSWORD` | Yes | Strong demo password, also delivered to public UI. |
+| `DEMO_ENABLED` | Yes | `false` by default; only set `true` after all release and recovery prerequisites pass. |
+| `DEMO_INACTIVITY_TIMEOUT`, `DEMO_MAX_LIFETIME`, `DEMO_ACTIVITY_PERSIST_INTERVAL`, `DEMO_CLEANUP_INTERVAL` | Optional | Defaults are `30m`, `24h`, `1m`, and `60m`; positive Go duration values may be lowered but cannot exceed approved security ceilings. |
+| `LEGACY_SHARED_DEMO_RETIREMENT` | Production prerequisite | Explicit `required` or owner-attested `not_present`. |
+| `LEGACY_SHARED_DEMO_USER_ID` | Conditional production prerequisite | Exact privately verified UUID when mode is `required`; leave empty for `not_present`. |
+| `LEGACY_SHARED_DEMO_EXPECTED_EMAIL` | Conditional production prerequisite | Separately verified identity marker paired with the UUID; never used to select an account. |
+| `DEMO_MAX_*` | Optional | Positive-integer limits for active, daily, retained, and per-account resources; defaults are documented in [full-stack demo](full-stack-demo.md). |
 | `GEMINI_API_KEY` | Optional | Server-only Gemini key; omit to disable extraction. |
 | `GEMINI_MODEL` | Optional | Available Gemini model ID; current app fallback is `gemini-3.5-flash-lite`, verify availability before use. |
 | `API_ORIGIN` | Cloudflare build | Render URL used by Next rewrite. Public, build-time only. |
@@ -123,10 +128,10 @@ Never put server variables in `NEXT_PUBLIC_*`, commit real values, or print secr
 
 1. Create free accounts/projects in Neon, Render, Cloudflare, and Google Cloud. Do not add a paid plan, billing method, custom domain, or unrelated database. Choose a new empty Neon database and copy its pooled TLS URL.
 2. Activate Brevo transactional email, register/verify the sender, create its API key, and confirm free-tier allowance. Keep `PUBLIC_REGISTRATION_ENABLED=false` during the pilot. Enable it only after the owner validates real verification and password-reset email links using a controlled account. If delivery fails, leave registration disabled. Gmail OAuth can be used instead if its production requirements are met.
-3. In Cloudflare, use the `ramaastra` `workers.dev` subdomain. The configured Worker name is `pocketbuddy` and the intended origin is `https://pocketbuddy.ramaastra.workers.dev`. In Render, create a Blueprint from `render.yaml`; enter the Neon URL, set `WEB_ORIGIN` to that exact Worker origin, and add the Brevo API key, verified sender email, and unique synthetic demo credentials. Keep the optional Gemini key empty unless its privacy and terms have been reviewed. Deploy and verify the API health path.
+3. In Cloudflare, use the `ramaastra` `workers.dev` subdomain. The configured Worker name is `pocketbuddy` and the intended origin is `https://pocketbuddy.ramaastra.workers.dev`. In Render, create a Blueprint from `render.yaml`; enter the Neon URL, set `WEB_ORIGIN` to that exact Worker origin, and add the Brevo API key and verified sender email. Keep `DEMO_ENABLED=false`. Before API release, privately verify and configure the exact legacy demo account UUID. Keep the optional Gemini key empty unless its privacy and terms have been reviewed. Deploy and verify the API health path.
 4. Do not set `NEXT_PUBLIC_API_URL`. For the current production URL, review the gated release and owner activation procedure in [operations.md](operations.md). The workflow builds the Worker from the approved release SHA and verifies its same-origin API proxy after deployment.
-5. Before public registration, the owner must perform the controlled live-email checks below using a mailbox they control and synthetic data. Verify mail links use the Worker origin, cookies are secure, account isolation holds, and the shared demo stays read-only. Check usage limits and provider alerts where available. Local Mailpit checks do not validate Brevo delivery.
-6. Announce availability only as a limited pilot with cold starts and no SLA. Do not invite real financial data into the shared demo or enable free-tier Gemini receipt uploads for real receipts. Export and verify a recovery copy before relying on user data.
+5. Before public registration, the owner must perform the controlled live-email checks below using a mailbox they control and synthetic data. Verify mail links use the Worker origin, cookies are secure, account isolation holds, and demo lifecycle/authorization holds. Verify usage limits and provider alerts where available. Local Mailpit checks do not validate Brevo delivery.
+6. Announce availability only as a limited pilot with cold starts and no SLA. Keep demo disabled until owner approval; demo receipt extraction is backend-disabled. Export and verify a recovery copy before relying on user data.
 
 ## Migration and rollback
 
@@ -139,7 +144,7 @@ The API applies embedded forward migrations at startup using `golang-migrate`. A
 3. Complete verification, sign in, reload, and check the session remains active. In browser devtools confirm session cookie is `Secure`, `HttpOnly`, `SameSite=Strict`, host-only; CSRF cookie is `Secure`, non-HttpOnly, and same-site.
 4. Create, edit, and delete a synthetic transaction; confirm another account cannot access it. Export a CSV and verify totals.
 5. Request password reset, use it once, verify old sessions are revoked, then verify a repeated token fails.
-6. Use the demo account and confirm it contains synthetic records. Do not test deletion or destructive changes on the shared demo.
+6. Only after the owner-controlled demo activation checklist is complete, verify a fresh isolated demo account, reset, expiry handling, quotas, and registered-account isolation with synthetic data. Never use production user financial data.
 7. If Gemini is enabled, use a synthetic receipt only. Check editable drafts, no image retention, and successful manual entry with Gemini unavailable.
 8. Wait for free services to sleep, then repeat health and sign-in checks after wake-up.
 

@@ -12,7 +12,6 @@ import (
 	"net/mail"
 	"net/smtp"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -252,12 +251,8 @@ func requestAuthToken(db *gorm.DB, purpose, origin string) gin.HandlerFunc {
 			return
 		}
 		email := strings.ToLower(strings.TrimSpace(input.Email))
-		if purpose == "reset" && strings.EqualFold(email, strings.TrimSpace(os.Getenv("DEMO_ACCOUNT_EMAIL"))) {
-			c.Status(http.StatusAccepted)
-			return
-		}
 		var user authUser
-		query := db.Table("users").Where("email = ? AND deleted_at IS NULL", email)
+		query := db.Table("users").Where("email = ? AND account_type = 'registered' AND deleted_at IS NULL", email)
 		if purpose == "verify" {
 			query = query.Where("email_verified_at IS NULL")
 		} else {
@@ -267,19 +262,6 @@ func requestAuthToken(db *gorm.DB, purpose, origin string) gin.HandlerFunc {
 			_ = issueAuthToken(db, user.ID, user.Email, purpose, origin)
 		}
 		c.Status(http.StatusAccepted)
-	}
-}
-
-// The shared demo is public and its credentials are disclosed by the UI.
-// Keep its seeded financial records and credentials immutable to visitors.
-func protectDemoWrites() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		identity, ok := c.Get("auth")
-		if ok && strings.EqualFold(identity.(authContext).Email, strings.TrimSpace(os.Getenv("DEMO_ACCOUNT_EMAIL"))) && c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead && c.Request.URL.Path != "/api/auth/logout" && c.Request.URL.Path != "/api/auth/me" && c.Request.URL.Path != "/api/transactions/extract" {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "The shared demo account is read-only"})
-			return
-		}
-		c.Next()
 	}
 }
 
@@ -295,7 +277,7 @@ func checkAuthToken(db *gorm.DB, purpose string) gin.HandlerFunc {
 			c.JSON(400, gin.H{"error": "Link is invalid or expired", "code": "invalid_link"})
 			return
 		}
-		query := db.Table("auth_tokens AS t").Joins("JOIN users AS u ON u.id = t.user_id").Where("t.token_hash = ? AND t.purpose = ? AND t.expires_at > ? AND u.deleted_at IS NULL", secretHash(input.Token), purpose, time.Now().UTC())
+		query := db.Table("auth_tokens AS t").Joins("JOIN users AS u ON u.id = t.user_id").Where("t.token_hash = ? AND t.purpose = ? AND t.expires_at > ? AND u.deleted_at IS NULL AND u.account_type='registered'", secretHash(input.Token), purpose, time.Now().UTC())
 		if purpose == "verify" {
 			query = query.Where("u.email_verified_at IS NULL")
 		} else {
@@ -332,7 +314,7 @@ func confirmAuthToken(db *gorm.DB, purpose string) gin.HandlerFunc {
 		err = db.Transaction(func(tx *gorm.DB) error {
 			hash := secretHash(input.Token)
 			var candidate struct{ UserID string }
-			if err := tx.Raw("SELECT user_id FROM auth_tokens WHERE token_hash = ? AND purpose = ? AND expires_at > ?", hash, purpose, time.Now().UTC()).Scan(&candidate).Error; err != nil {
+			if err := tx.Raw("SELECT t.user_id FROM auth_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash = ? AND t.purpose = ? AND t.expires_at > ? AND u.account_type='registered'", hash, purpose, time.Now().UTC()).Scan(&candidate).Error; err != nil {
 				return err
 			}
 			if candidate.UserID == "" {
@@ -388,8 +370,8 @@ func confirmAuthToken(db *gorm.DB, purpose string) gin.HandlerFunc {
 func deleteAccount(db *gorm.DB, secure bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		identity := c.MustGet("auth").(authContext)
-		if strings.EqualFold(identity.Email, strings.TrimSpace(os.Getenv("DEMO_ACCOUNT_EMAIL"))) {
-			c.JSON(http.StatusForbidden, gin.H{"error": "The shared demo account cannot be deleted"})
+		if identity.AccountType == "demo" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Demo accounts cannot be deleted through account settings", "code": "demo_forbidden"})
 			return
 		}
 		var input struct {
@@ -405,7 +387,7 @@ func deleteAccount(db *gorm.DB, secure bool) gin.HandlerFunc {
 			return
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := lockCategoryChanges(tx, identity.UserID); err != nil {
+			if err := lockCategoryChanges(tx, identity.UserID, identity.SessionID); err != nil {
 				return err
 			}
 			now := time.Now().UTC()

@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { Suspense } from 'react';
 import { ColorSchemeScript, createTheme, MantineProvider, mantineHtmlProps } from '@mantine/core';
 import '@fontsource-variable/plus-jakarta-sans';
 import '@mantine/core/styles.layer.css';
@@ -21,5 +22,5 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
-  return <html lang="en" {...mantineHtmlProps}><head><ColorSchemeScript forceColorScheme="dark" /></head><body><MantineProvider theme={theme} forceColorScheme="dark"><PocketBuddyApp />{children}</MantineProvider></body></html>;
+  return <html lang="en" {...mantineHtmlProps}><head><ColorSchemeScript forceColorScheme="dark" /></head><body><MantineProvider theme={theme} forceColorScheme="dark"><Suspense fallback={<div className="account-loading-screen" role="status" aria-label="Loading Pocket Buddy"/>}><PocketBuddyApp /></Suspense>{children}</MantineProvider></body></html>;
 }

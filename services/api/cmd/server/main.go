@@ -25,12 +25,16 @@ import (
 )
 
 type User struct {
-	ID             string `gorm:"type:uuid;primaryKey" json:"id"`
-	Email          string `gorm:"uniqueIndex;not null" json:"email"`
-	Name           string `gorm:"not null;default:''" json:"name"`
-	Currency       string `gorm:"default:IDR" json:"currency"`
-	Locale         string `gorm:"default:id-ID" json:"locale"`
-	OpeningBalance int64  `gorm:"default:0" json:"openingBalance"`
+	ID                string     `gorm:"type:uuid;primaryKey" json:"id"`
+	Email             string     `gorm:"uniqueIndex;not null" json:"email"`
+	Name              string     `gorm:"not null;default:''" json:"name"`
+	Currency          string     `gorm:"default:IDR" json:"currency"`
+	Locale            string     `gorm:"default:id-ID" json:"locale"`
+	OpeningBalance    int64      `gorm:"default:0" json:"openingBalance"`
+	AccountType       string     `gorm:"not null;default:registered" json:"-"`
+	DemoExpiresAt     *time.Time `json:"-"`
+	DemoIdleExpiresAt *time.Time `json:"-"`
+	DemoRevokedAt     *time.Time `json:"-"`
 }
 type Category struct {
 	ID       string  `gorm:"type:uuid;primaryKey" json:"id"`
@@ -72,12 +76,35 @@ func main() {
 	if err := runMigrations(dsn); err != nil {
 		log.Fatal("database migration failed")
 	}
-	if err := seedDemoAccount(db, os.Getenv("DEMO_ACCOUNT_EMAIL"), os.Getenv("DEMO_ACCOUNT_PASSWORD")); err != nil {
-		log.Fatal("demo account provisioning failed")
+	if os.Getenv("APP_ENV") == "production" || strings.TrimSpace(os.Getenv("LEGACY_SHARED_DEMO_RETIREMENT")) != "" {
+		if err := retireLegacyDemoFromEnvironment(db); err != nil {
+			log.Fatal("legacy shared demo retirement failed")
+		}
+	}
+	limits, err := readDemoLimits()
+	if err != nil {
+		log.Fatal("demo limits configuration is invalid")
+	}
+	if err := configureDemoLimits(db, limits); err != nil {
+		log.Fatal("demo limits could not be configured")
+	}
+	lifecycleSettings, err := readDemoLifecycleSettings()
+	if err != nil {
+		log.Fatal("demo lifecycle configuration is invalid")
+	}
+	applyDemoLifecycleSettings(lifecycleSettings)
+	if !demoEnabled() {
+		if err := revokeAllDemoSessions(db); err != nil {
+			log.Fatal("demo access disablement failed")
+		}
+	}
+	if err := cleanupExpiredDemos(db, time.Now().UTC()); err != nil {
+		slog.Error("background operation failed", "operation", "demo_retention_cleanup")
 	}
 
 	startTransactionPurge(db)
 	startAccountPurge(db)
+	startDemoCleanup(db)
 
 	// Request URLs can contain financial search terms; avoid access logs.
 	r := gin.New()
@@ -102,8 +129,8 @@ func main() {
 
 	webOrigin := env("WEB_ORIGIN", "http://localhost:3000")
 	secureCookies := env("COOKIE_SECURE", fmt.Sprintf("%t", strings.HasPrefix(webOrigin, "https://"))) == "true"
-	registerAuthRoutes(r, db, webOrigin, secureCookies, publicRegistrationEnabled())
-	registerProfileRoutes(r, db, webOrigin)
+	registerAuthRoutes(r, db, webOrigin, secureCookies, publicRegistrationEnabled(), limits)
+	registerProfileRoutes(r, db, webOrigin, secureCookies)
 	if err := r.Run(":" + env("PORT", "8080")); err != nil {
 		log.Fatal(err)
 	}

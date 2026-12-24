@@ -13,6 +13,8 @@ source_db="pocket_buddy_backup_source_$$"
 restore_db="pocket_buddy_restore_test_$$"
 api_image="pocket-buddy-backup-test:$$"
 api_container="pocket-buddy-backup-test-$$"
+restore_api_container="pocket-buddy-restore-recovery-test-$$"
+reenable_api_container="pocket-buddy-restore-reenable-test-$$"
 api_port=18082
 temp_root="$(mktemp -d /tmp/pocket-buddy-backup-test.XXXXXX)"
 export GNUPGHOME="$temp_root/gnupg"
@@ -21,6 +23,8 @@ mkdir -p "$temp_root/bin"
 
 cleanup() {
 	docker rm --force "$api_container" >/dev/null 2>&1 || true
+	docker rm --force "$restore_api_container" >/dev/null 2>&1 || true
+	docker rm --force "$reenable_api_container" >/dev/null 2>&1 || true
 	docker image rm "$api_image" >/dev/null 2>&1 || true
 	docker compose --env-file /dev/null exec --no-TTY db dropdb -U pocket_buddy "$source_db" >/dev/null 2>&1 || true
 	docker compose --env-file /dev/null exec --no-TTY db dropdb -U pocket_buddy "$restore_db" >/dev/null 2>&1 || true
@@ -88,8 +92,25 @@ docker rm --force "$api_container" >/dev/null
 user_id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 category_id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 transaction_id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+active_demo_id='11111111-1111-4111-8111-111111111111'
+expired_demo_id='22222222-2222-4222-8222-222222222222'
+revoked_demo_id='33333333-3333-4333-8333-333333333333'
+retired_demo_id='44444444-4444-4444-8444-444444444444'
+active_demo_session='55555555-5555-4555-8555-555555555555'
+expired_demo_session='66666666-6666-4666-8666-666666666666'
+revoked_demo_session='77777777-7777-4777-8777-777777777777'
+retirement_tombstone_id='88888888-8888-4888-8888-888888888888'
 docker compose --env-file /dev/null exec --no-TTY db psql -U pocket_buddy -d "$source_db" -v ON_ERROR_STOP=1 \
-	--command="INSERT INTO users (id,email,password_hash) VALUES ('$user_id','backup-test@example.test','synthetic'); INSERT INTO categories (id,user_id,name,kind) VALUES ('$category_id','$user_id','Backup test','expense'); INSERT INTO transactions (id,user_id,category_id,kind,amount,transaction_date,description) VALUES ('$transaction_id','$user_id','$category_id','expense',12345,'2026-01-02','synthetic backup validation');" >/dev/null
+	--command="INSERT INTO users (id,email,password_hash,email_verified_at) VALUES ('$user_id','backup-test@example.test','synthetic',now()); INSERT INTO categories (id,user_id,name,kind) VALUES ('$category_id','$user_id','Backup test','expense'); INSERT INTO transactions (id,user_id,category_id,kind,amount,transaction_date,description) VALUES ('$transaction_id','$user_id','$category_id','expense',12345,'2026-01-02','synthetic backup validation');
+	INSERT INTO users (id,email,password_hash,email_verified_at,account_type,demo_expires_at,demo_idle_expires_at) VALUES ('$active_demo_id','active-backup-demo@demo.invalid','!',now(),'demo',now()+interval '24 hours',now()+interval '30 minutes');
+	INSERT INTO users (id,email,password_hash,email_verified_at,account_type,demo_expires_at,demo_idle_expires_at) VALUES ('$expired_demo_id','expired-backup-demo@demo.invalid','!',now(),'demo',now()-interval '1 hour',now()-interval '1 hour');
+	INSERT INTO users (id,email,password_hash,email_verified_at,account_type,demo_expires_at,demo_idle_expires_at,demo_revoked_at) VALUES ('$revoked_demo_id','revoked-backup-demo@demo.invalid','!',now(),'demo',now()+interval '24 hours',now()+interval '30 minutes',now());
+	INSERT INTO users (id,email,password_hash,account_type,demo_revoked_at) VALUES ('$retired_demo_id','retired-backup-demo@demo.invalid','!','retired_demo',now());
+	INSERT INTO sessions (id,user_id,token_hash,csrf_hash,expires_at,last_activity_at) VALUES ('$active_demo_session','$active_demo_id',encode(digest('synthetic-active-token','sha256'),'hex'),encode(digest('synthetic-active-csrf','sha256'),'hex'),now()+interval '30 minutes',now()),('$expired_demo_session','$expired_demo_id',encode(digest('synthetic-expired-token','sha256'),'hex'),encode(digest('synthetic-expired-csrf','sha256'),'hex'),now()+interval '30 minutes',now()),('$revoked_demo_session','$revoked_demo_id',encode(digest('synthetic-revoked-token','sha256'),'hex'),encode(digest('synthetic-revoked-csrf','sha256'),'hex'),now()+interval '30 minutes',now());
+	INSERT INTO demo_usage (user_id,transaction_writes,category_creations,budget_creations,recurring_creations,occurrence_creations) VALUES ('$active_demo_id',7,2,1,1,3),('$expired_demo_id',4,1,0,0,1),('$revoked_demo_id',9,3,2,1,4);
+	INSERT INTO demo_daily_provisions (utc_day,provisioned_count) VALUES ((now() at time zone 'UTC')::date,7);
+	INSERT INTO demo_reset_events (user_id,reset_at) VALUES ('$active_demo_id',now()-interval '10 minutes'),('$active_demo_id',now()-interval '20 minutes');
+	INSERT INTO retired_shared_demo_accounts (user_id,retired_at) VALUES ('$retirement_tombstone_id',now()-interval '1 day');" >/dev/null
 
 export DATABASE_URL="$database_url"
 export BACKUP_GPG_RECIPIENT="$recipient"
@@ -106,4 +127,38 @@ RESTORE_DATABASE_URL="$restore_url" scripts/restore-postgres-disposable.sh "$BAC
 
 restored="$(psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 --dbname="$restore_url" --command="SELECT count(*) FROM transactions t JOIN categories c ON c.id=t.category_id AND c.user_id=t.user_id JOIN users u ON u.id=t.user_id WHERE t.id='$transaction_id' AND t.amount=12345 AND t.description='synthetic backup validation'")"
 [[ "$restored" == 1 ]] || { echo 'restored synthetic financial data or relational integrity did not match' >&2; exit 1; }
-echo 'PASS encrypted logical backup, local restore, migration version, representative records, and foreign-key relationships'
+
+recovery_checks="$(psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 --dbname="$restore_url" --command="SELECT (SELECT count(*) FROM users WHERE id='$user_id' AND account_type='registered') || '|' || (SELECT count(*) FROM users WHERE id IN ('$active_demo_id','$expired_demo_id','$revoked_demo_id') AND account_type='demo') || '|' || (SELECT count(*) FROM users WHERE id='$retired_demo_id' AND account_type='retired_demo') || '|' || (SELECT count(*) FROM sessions WHERE id IN ('$active_demo_session','$expired_demo_session','$revoked_demo_session')) || '|' || (SELECT count(*) FROM demo_usage WHERE user_id='$active_demo_id') || '|' || (SELECT provisioned_count FROM demo_daily_provisions WHERE utc_day=(now() at time zone 'UTC')::date) || '|' || (SELECT count(*) FROM demo_reset_events WHERE user_id='$active_demo_id') || '|' || (SELECT count(*) FROM retired_shared_demo_accounts WHERE user_id='$retirement_tombstone_id')")"
+[[ "$recovery_checks" == '1|3|1|3|1|7|2|1' ]] || { echo 'backup restore did not preserve synthetic demo lifecycle, sessions, quotas, or retirement state' >&2; exit 1; }
+
+docker run --detach --name "$restore_api_container" --network host \
+	--env "DATABASE_URL=$restore_url" --env APP_ENV=test --env "PORT=$api_port" \
+	--env DEMO_ENABLED=false --env PUBLIC_REGISTRATION_ENABLED=false --env MAIL_PROVIDER=mailpit "$api_image" >/dev/null
+ready=false
+for _ in {1..30}; do
+	if curl --fail --silent "http://127.0.0.1:$api_port/api/health" >/dev/null; then ready=true; break; fi
+	sleep 1
+done
+[[ "$ready" == true ]] || { docker logs "$restore_api_container"; echo 'disabled restore recovery API did not start' >&2; exit 1; }
+disabled_config="$(curl --fail --silent "http://127.0.0.1:$api_port/api/auth/config")"
+[[ "$disabled_config" == *'"demoEnabled":false'* ]] || { echo 'restored database was exposed with demo access enabled' >&2; exit 1; }
+docker rm --force "$restore_api_container" >/dev/null
+
+reconciled="$(psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 --dbname="$restore_url" --command="SELECT (SELECT count(*) FROM users WHERE id='$user_id' AND account_type='registered') || '|' || (SELECT count(*) FROM transactions WHERE user_id='$user_id' AND id='$transaction_id') || '|' || (SELECT count(*) FROM users WHERE id IN ('$active_demo_id','$expired_demo_id','$revoked_demo_id') AND account_type='demo') || '|' || (SELECT count(*) FROM sessions WHERE user_id IN ('$active_demo_id','$expired_demo_id','$revoked_demo_id')) || '|' || (SELECT count(*) FROM users WHERE id='$retired_demo_id' AND account_type='retired_demo') || '|' || (SELECT provisioned_count FROM demo_daily_provisions WHERE utc_day=(now() at time zone 'UTC')::date) || '|' || (SELECT count(*) FROM retired_shared_demo_accounts WHERE user_id='$retirement_tombstone_id')")"
+[[ "$reconciled" == '1|1|0|0|1|7|1' ]] || { echo 'pre-exposure recovery damaged registered data or failed to revoke and reconcile demo lifecycle state' >&2; exit 1; }
+
+docker run --detach --name "$reenable_api_container" --network host \
+	--env "DATABASE_URL=$restore_url" --env APP_ENV=test --env "PORT=$api_port" \
+	--env DEMO_ENABLED=true --env PUBLIC_REGISTRATION_ENABLED=false --env MAIL_PROVIDER=mailpit "$api_image" >/dev/null
+ready=false
+for _ in {1..30}; do
+	if curl --fail --silent "http://127.0.0.1:$api_port/api/health" >/dev/null; then ready=true; break; fi
+	sleep 1
+done
+[[ "$ready" == true ]] || { docker logs "$reenable_api_container"; echo 'reenabled local verification API did not start' >&2; exit 1; }
+reenabled_config="$(curl --fail --silent "http://127.0.0.1:$api_port/api/auth/config")"
+[[ "$reenabled_config" == *'"demoEnabled":true'* ]] || { echo 'synthetic re-enable check did not apply demo feature flag' >&2; exit 1; }
+old_session_status="$(curl --silent --output /dev/null --write-out '%{http_code}' --header 'Cookie: pocket_buddy_session=synthetic-active-token' "http://127.0.0.1:$api_port/api/auth/me")"
+[[ "$old_session_status" == 401 ]] || { echo 'restored pre-disable demo session became valid after re-enablement' >&2; exit 1; }
+docker rm --force "$reenable_api_container" >/dev/null
+echo 'PASS encrypted backup/restore, registered integrity, active/expired/revoked demo session revocation, quota and retirement-state restoration, disabled pre-exposure reconciliation, and non-revival after re-enablement'

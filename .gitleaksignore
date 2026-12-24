@@ -1,0 +1,5 @@
+# Owner-approved synthetic-fixture false positive (2026-12-24): Gitleaks 8.24.3
+# curl-auth-header matched a test request that used only synthetic registered
+# session and CSRF values. The test now supplies those values with curl --cookie;
+# this exact historical commit/path/rule/line entry preserves all other scans.
+a9d527b6fd8d4760a4475594fd7d71d3838e8dd5:scripts/test-demo-migration-upgrade.sh:curl-auth-header:240

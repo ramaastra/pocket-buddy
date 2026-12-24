@@ -85,7 +85,7 @@ func saveTransactionsBatch(db *gorm.DB) gin.HandlerFunc {
 			items = append(items, Transaction{ID: uuid.NewString(), UserID: user, Description: tx.Description, Kind: tx.Kind, Amount: tx.Amount, TransactionDate: date, CategoryID: tx.CategoryID, Merchant: tx.Merchant, Note: tx.Note})
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := lockCategoryChanges(tx, user); err != nil {
+			if err := lockCategoryChanges(tx, user, c.MustGet("auth").(authContext).SessionID); err != nil {
 				return err
 			}
 			for i, record := range items {
@@ -109,6 +109,9 @@ func saveTransactionsBatch(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		if err != nil {
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not save transactions"})
 			return
 		}
@@ -279,7 +282,7 @@ func saveTransaction(db *gorm.DB, update bool) gin.HandlerFunc {
 		}
 		var row transactionRow
 		err = db.Transaction(func(tx *gorm.DB) error {
-			if err := lockCategoryChanges(tx, user); err != nil {
+			if err := lockCategoryChanges(tx, user, c.MustGet("auth").(authContext).SessionID); err != nil {
 				return err
 			}
 			if input.CategoryID != nil {
@@ -316,6 +319,9 @@ func saveTransaction(db *gorm.DB, update bool) gin.HandlerFunc {
 			return
 		}
 		if err != nil {
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not save transaction"})
 			return
 		}
@@ -333,14 +339,30 @@ func deleteTransaction(db *gorm.DB) gin.HandlerFunc {
 			c.JSON(404, gin.H{"error": "Transaction not found"})
 			return
 		}
-		now := time.Now().UTC()
-		result := db.Table("transactions").Where("id = ? AND user_id = ? AND deleted_at IS NULL", id, c.MustGet("auth").(authContext).UserID).Updates(map[string]interface{}{"deleted_at": now, "purge_at": now.Add(30 * 24 * time.Hour)})
-		if result.Error != nil {
+		identity := c.MustGet("auth").(authContext)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := lockCategoryChanges(tx, identity.UserID, identity.SessionID); err != nil {
+				return err
+			}
+			now := time.Now().UTC()
+			result := tx.Table("transactions").Where("id = ? AND user_id = ? AND deleted_at IS NULL", id, identity.UserID).Updates(map[string]interface{}{"deleted_at": now, "purge_at": now.Add(30 * 24 * time.Hour)})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return nil
+		})
+		if err != nil {
+			if writeDemoWriteError(c, err) {
+				return
+			}
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(404, gin.H{"error": "Transaction not found"})
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not delete transaction"})
-			return
-		}
-		if result.RowsAffected == 0 {
-			c.JSON(404, gin.H{"error": "Transaction not found"})
 			return
 		}
 		c.Status(204)
@@ -353,13 +375,29 @@ func restoreTransaction(db *gorm.DB) gin.HandlerFunc {
 			c.JSON(404, gin.H{"error": "Transaction not found"})
 			return
 		}
-		result := db.Table("transactions").Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL AND purge_at > ?", id, c.MustGet("auth").(authContext).UserID, time.Now().UTC()).Updates(map[string]interface{}{"deleted_at": nil, "purge_at": nil})
-		if result.Error != nil {
+		identity := c.MustGet("auth").(authContext)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := lockCategoryChanges(tx, identity.UserID, identity.SessionID); err != nil {
+				return err
+			}
+			result := tx.Table("transactions").Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL AND purge_at > ?", id, identity.UserID, time.Now().UTC()).Updates(map[string]interface{}{"deleted_at": nil, "purge_at": nil})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return nil
+		})
+		if err != nil {
+			if writeDemoWriteError(c, err) {
+				return
+			}
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(404, gin.H{"error": "Transaction not found or restore period expired"})
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not restore transaction"})
-			return
-		}
-		if result.RowsAffected == 0 {
-			c.JSON(404, gin.H{"error": "Transaction not found or restore period expired"})
 			return
 		}
 		c.Status(204)

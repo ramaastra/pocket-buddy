@@ -106,7 +106,7 @@ func saveBudget(db *gorm.DB, update bool) gin.HandlerFunc {
 		}
 		user := c.MustGet("auth").(authContext).UserID
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := lockCategoryChanges(tx, user); err != nil {
+			if err := lockCategoryChanges(tx, user, c.MustGet("auth").(authContext).SessionID); err != nil {
 				return err
 			}
 			var count int64
@@ -143,6 +143,9 @@ func saveBudget(db *gorm.DB, update bool) gin.HandlerFunc {
 		case errors.Is(err, errBudgetConflict):
 			c.JSON(409, gin.H{"error": "A budget already exists for this category and period"})
 		case err != nil:
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not save budget"})
 		default:
 			status := 201
@@ -162,13 +165,29 @@ func deleteBudget(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		user := c.MustGet("auth").(authContext).UserID
-		result := db.Table("budgets").Where("id = ? AND user_id = ? AND deleted_at IS NULL", id, user).Updates(map[string]interface{}{"deleted_at": time.Now().UTC(), "updated_at": time.Now().UTC()})
-		if result.Error != nil {
+		identity := c.MustGet("auth").(authContext)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := lockCategoryChanges(tx, user, identity.SessionID); err != nil {
+				return err
+			}
+			result := tx.Table("budgets").Where("id = ? AND user_id = ? AND deleted_at IS NULL", id, user).Updates(map[string]interface{}{"deleted_at": time.Now().UTC(), "updated_at": time.Now().UTC()})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return nil
+		})
+		if err != nil {
+			if writeDemoWriteError(c, err) {
+				return
+			}
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(404, gin.H{"error": "Budget not found"})
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not remove budget"})
-			return
-		}
-		if result.RowsAffected == 0 {
-			c.JSON(404, gin.H{"error": "Budget not found"})
 			return
 		}
 		c.Status(204)
