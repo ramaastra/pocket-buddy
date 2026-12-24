@@ -4,7 +4,7 @@ COPY go.mod ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -o /out/api ./cmd/server
-FROM alpine:3.22
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates
 COPY --from=build /out/api /api
 EXPOSE 8080
