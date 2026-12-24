@@ -2,6 +2,8 @@
 
 This runbook is for the existing Cloudflare Worker, Render API, Neon PostgreSQL, Brevo, and GitHub Actions setup. It adds no service or paid infrastructure. It does not promise uptime or an exact recovery time on free tiers.
 
+See [Phase 4A release readiness](phase4-release-readiness.md) for the product-quality audit, known limitations, backup recommendation requiring owner approval, and the deferred Phase 4B default-branch migration plan.
+
 ## Release flow
 
 Production changes must be merged by pull request into `feat/production-deployment-readiness`. `Quality gates` and `Secret scan` remain required. CI runs on all pull requests and pushes to `master` or the protected production branch; no path filters can leave required checks pending.
