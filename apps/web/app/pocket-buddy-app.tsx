@@ -1,8 +1,10 @@
 'use client';
 
 import Link from 'next/link';
+import Image from 'next/image';
 import { ApiError, apiRequest, apiUpload } from './api';
 import { avatarInitial, type Session } from './session';
+import { currencyDigits, currencySymbol, formatAmountInput, formatMoney, inputToMinor, isSupportedCurrency, minorToInput } from './money';
 import { getUILanguage, translateUI, useLocalizedDocument, type Language } from './i18n';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { Pagination as MantinePagination, Paper, UnstyledButton, Modal, Popover, Select } from '@mantine/core';
@@ -57,7 +59,7 @@ type Budget = { id: string; category: string; limit: number; period: 'Weekly' | 
 type Schedule = { id: string; name: string; category: string; kind: Kind; amount: number; cadence: 'Weekly' | 'Monthly' | 'Yearly'; nextDate: string; paused?: boolean; pending?: boolean; occurrenceId?: string; merchant?: string; note?: string };
 type Category = { id: string; name: string; kind: Kind; color: string; icon?: string; parent?: string };
 type DeletedTransaction = Transaction & { deletedAt: string };
-type DemoState = { transactions: Transaction[]; budgets: Budget[]; schedules: Schedule[]; occurrences?: Schedule[]; categories: Category[]; deleted: DeletedTransaction[]; openingBalance: number; currency: string; language: 'en' | 'id'; transactionEntryDefault?: 'scan' | 'manual'; paginationSamplesAdded?: boolean; recurringSamplesAdded?: boolean };
+type DemoState = { transactions: Transaction[]; budgets: Budget[]; schedules: Schedule[]; occurrences?: Schedule[]; categories: Category[]; deleted: DeletedTransaction[]; openingBalance: number; currency: string; language: 'en' | 'id'; transactionEntryDefault?: 'scan' | 'manual' };
 
 let balanceHighlightHasPlayed = false;
 
@@ -70,34 +72,7 @@ const nav = [
   { href: '/settings', label: 'Settings', icon: Settings },
 ];
 
-function fmt(amount: number, currency = 'IDR') {
-  const digits = new Intl.NumberFormat('en-US', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 0;
-  const hasFraction = digits > 0 && Math.abs(amount) % (10 ** digits) !== 0;
-  return new Intl.NumberFormat('en-US', { style: 'currency', currency, minimumFractionDigits: hasFraction ? digits : 0, maximumFractionDigits: digits }).format(amount / (10 ** digits)).replace('IDR', 'Rp');
-}
-function formatAmount(value: string) {
-  const [whole = '', fraction] = value.replace(/[^\d.]/g, '').split('.', 2);
-  const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  return fraction === undefined ? grouped : `${grouped}.${fraction}`;
-}
-function amountDigits(currency: string) { return new Intl.NumberFormat('en-US', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 0; }
-function minorToInput(value: string, currency: string) {
-  if (!value || !Number.isSafeInteger(Number(value))) return '';
-  const digits = amountDigits(currency); const scale = 10 ** digits; const amount = BigInt(value);
-  const whole = amount / BigInt(scale); const fraction = (amount % BigInt(scale)).toString().padStart(digits, '0').replace(/0+$/, '');
-  return `${whole}${fraction ? `.${fraction}` : ''}`;
-}
-function inputToMinor(value: string, currency: string) {
-  const digits = amountDigits(currency); const match = value.replace(/,/g, '').trim().match(/^(\d+)(?:\.(\d*))?$/);
-  if (!match || (match[2] ?? '').length > digits) return NaN;
-  const scale = BigInt(10) ** BigInt(digits); const fraction = (match[2] ?? '').padEnd(digits, '0');
-  const minor = BigInt(match[1]) * scale + BigInt(fraction || '0');
-  return minor <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(minor) : NaN;
-}
-function currencySymbol(currency: string) {
-  if (currency === 'IDR') return 'Rp';
-  return new Intl.NumberFormat('en-US', { style: 'currency', currency }).formatToParts(0).find((part) => part.type === 'currency')?.value ?? currency;
-}
+function fmt(amount: number, currency = 'IDR') { return formatMoney(amount, currency); }
 function AmountInput({ value, onChange, currency = 'IDR', placeholder = '0', ariaLabel = 'Amount' }: { value: string; onChange: (value: string) => void; currency?: string; placeholder?: string; ariaLabel?: string }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [editingValue, setEditingValue] = useState(() => minorToInput(value, currency));
@@ -105,7 +80,7 @@ function AmountInput({ value, onChange, currency = 'IDR', placeholder = '0', ari
   useEffect(() => { if (!focused) setEditingValue(minorToInput(value, currency)); }, [value, currency, focused]);
   const pendingCaret = useRef<{ digits: number; afterDecimal: boolean } | null>(null);
   const [formatRevision, setFormatRevision] = useState(0);
-  const formattedValue = formatAmount(editingValue);
+  const formattedValue = formatAmountInput(editingValue);
   useLayoutEffect(() => {
     const input = inputRef.current;
     const digitPosition = pendingCaret.current;
@@ -123,7 +98,7 @@ function AmountInput({ value, onChange, currency = 'IDR', placeholder = '0', ari
     input.setSelectionRange(caret, caret);
     pendingCaret.current = null;
   }, [formattedValue, formatRevision]);
-  return <div className="amount-input"><span>{currencySymbol(currency)}</span><input ref={inputRef} required inputMode={amountDigits(currency) ? 'decimal' : 'numeric'} type="text" placeholder={placeholder} value={formattedValue} onFocus={() => setFocused(true)} onBlur={() => { setFocused(false); setEditingValue(minorToInput(value, currency)); }} onChange={(event) => {
+  return <div className="amount-input"><span>{currencySymbol(currency)}</span><input ref={inputRef} required inputMode={currencyDigits(currency) ? 'decimal' : 'numeric'} type="text" placeholder={placeholder} value={formattedValue} onFocus={() => setFocused(true)} onBlur={() => { setFocused(false); setEditingValue(minorToInput(value, currency)); }} onChange={(event) => {
     const input = event.currentTarget;
     const caret = input.selectionStart ?? input.value.length;
     const beforeCaret = input.value.slice(0, caret);
@@ -464,7 +439,7 @@ export default function PocketBuddyApp() {
     const [settings, active, deleted, categoryResult, budgetResult, recurringResult] = await Promise.all([apiRequest<ApiSettings>('/settings'), all('/transactions'), all('/transactions/deleted'), apiRequest<{ categories: ApiCategory[] }>('/categories'), apiRequest<{ budgets: ApiBudget[] }>(`/budgets?on=${on}`), apiRequest<{ schedules: ApiRecurring[]; occurrences: ApiOccurrence[] }>('/recurring')]);
     const apiCategories = categoryResult.categories ?? [];
     const categories = apiCategories.map((c) => ({ id: c.id, name: c.name, kind: c.kind, icon: c.icon, color: c.color || 'aqua', parent: apiCategories.find((p) => p.id === c.parentId && p.kind === c.kind)?.name }));
-    if (settings.currency !== 'IDR') throw new Error('This account uses a currency that the financial screens do not support yet.');
+    if (!isSupportedCurrency(settings.currency)) throw new Error('This account uses a currency that the financial screens do not support yet.');
     const scheduleRows: Schedule[] = recurringResult.schedules.map((s) => ({ id: s.id, name: s.description, category: apiCategories.find((c) => c.id === s.categoryId)?.name || '', kind: s.kind, amount: s.amount, cadence: (s.frequency[0].toUpperCase() + s.frequency.slice(1)) as Schedule['cadence'], nextDate: s.nextDate, paused: s.paused }));
     const occurrences: Schedule[] = recurringResult.occurrences.map((o) => ({ id: o.id, occurrenceId: o.id, name: o.description, category: apiCategories.find((c) => c.id === o.categoryId)?.name || '', kind: o.kind, amount: o.amount, cadence: scheduleRows.find((s) => s.id === o.scheduleId)?.cadence || 'Monthly', nextDate: o.date, pending: true, merchant: o.merchant, note: o.note }));
     return { ...emptyAccount, schedules: scheduleRows, occurrences, openingBalance: settings.openingBalance, currency: settings.currency, language: settings.locale === 'id-ID' ? 'id' as const : 'en' as const, transactionEntryDefault: settings.transactionEntryDefault, categories, transactions: active.map((t) => fromApiTransaction(t, apiCategories)), deleted: deleted.map((t) => ({ ...fromApiTransaction(t, apiCategories), deletedAt: (t.deletedAt || '').slice(0, 10) })), budgets: (budgetResult.budgets ?? []).map((b) => ({ id: b.id, category: apiCategories.find((c) => c.id === b.categoryId && c.kind === 'expense')?.name || '', limit: b.amount, period: b.period === 'weekly' ? 'Weekly' as const : 'Monthly' as const, spent: b.spent })) };
@@ -835,7 +810,6 @@ function TransactionsPage({ items, all, currency, search, setSearch, kindFilter,
   </>;
 }
 
-/* eslint-disable @next/next/no-img-element -- These are local object URLs for user-selected images; the image optimizer cannot fetch them. */
 function TransactionEntryPage({ defaultMode, allowScan = true, categories, currency, onSave, onCommit, fileName, setFileName, drafts, setDrafts, onDone, extractImage }: { defaultMode: 'scan' | 'manual'; allowScan?: boolean; categories: Category[]; currency: string; onSave: (tx: Omit<Transaction, 'id'>, id?: string) => void | Promise<void>; onCommit: (items: Omit<Transaction, 'id'>[]) => Promise<void> | void; fileName: string; setFileName: (name: string) => void; drafts: Transaction[]; setDrafts: (drafts: Transaction[]) => void; onDone: () => void; extractImage?: (file: File) => Promise<Transaction[]> }) {
   const [mode, setMode] = useState<'scan' | 'manual'>(allowScan ? defaultMode : 'manual');
   if (mode === 'manual') return <TransactionForm categories={categories} currency={currency} onSave={onSave} onBackToScan={allowScan ? () => requestDiscard(() => setMode('scan')) : undefined}/>;
@@ -1039,7 +1013,7 @@ function ScanPage({ fileName, setFileName, drafts, setDrafts, categories, curren
       <div className="upload-icon"><FileImage size={26}/></div>
       <div className="upload-heading"><h2>Bring a receipt or screenshot</h2><button className="scan-help-trigger" type="button" aria-label="How receipt scanning works" onClick={() => setShowHowItWorks(true)}><CircleHelp size={18}/></button></div>
       <p>One image at a time. We’ll turn it into editable drafts for you to review.</p>
-      {previewUrl ? <div className={`drop-zone has-preview ${isDragging ? 'is-dragging' : ''}`} onDragOver={(event) => { event.preventDefault(); setIsDragging(true); }} onDragLeave={() => setIsDragging(false)} onDrop={(event) => { event.preventDefault(); setIsDragging(false); chooseFile(event.dataTransfer.files?.[0]); }}><div className="upload-preview-content"><button className="upload-preview-button" type="button" aria-label="Open full size receipt preview" onClick={() => setShowImagePreview(true)}><img className="upload-preview" src={previewUrl} alt="Selected receipt preview"/></button><span className="upload-preview-copy"><strong>{fileName}</strong><button className="upload-preview-hint" type="button" onClick={() => setShowImagePreview(true)}>Click to preview full size</button><button className="upload-replace-prompt" type="button" onClick={() => fileInputRef.current?.click()}><Upload size={14}/>Choose a different image</button></span></div></div> : <button className={`drop-zone drop-zone-empty ${isDragging ? 'is-dragging' : ''}`} type="button" onClick={() => fileInputRef.current?.click()} onDragOver={(event) => { event.preventDefault(); setIsDragging(true); }} onDragLeave={() => setIsDragging(false)} onDrop={(event) => { event.preventDefault(); setIsDragging(false); chooseFile(event.dataTransfer.files?.[0]); }}><span className="drop-zone-icon"><Upload size={20}/></span><strong>Drop an image here or browse</strong><small>PNG, JPG, or WEBP · one image at a time</small><span className="drop-zone-choose">Choose image</span></button>}
+      {previewUrl ? <div className={`drop-zone has-preview ${isDragging ? 'is-dragging' : ''}`} onDragOver={(event) => { event.preventDefault(); setIsDragging(true); }} onDragLeave={() => setIsDragging(false)} onDrop={(event) => { event.preventDefault(); setIsDragging(false); chooseFile(event.dataTransfer.files?.[0]); }}><div className="upload-preview-content"><button className="upload-preview-button" type="button" aria-label="Open full size receipt preview" onClick={() => setShowImagePreview(true)}><Image className="upload-preview" src={previewUrl} alt="Selected receipt preview" width={1600} height={1200} unoptimized/></button><span className="upload-preview-copy"><strong>{fileName}</strong><button className="upload-preview-hint" type="button" onClick={() => setShowImagePreview(true)}>Click to preview full size</button><button className="upload-replace-prompt" type="button" onClick={() => fileInputRef.current?.click()}><Upload size={14}/>Choose a different image</button></span></div></div> : <button className={`drop-zone drop-zone-empty ${isDragging ? 'is-dragging' : ''}`} type="button" onClick={() => fileInputRef.current?.click()} onDragOver={(event) => { event.preventDefault(); setIsDragging(true); }} onDragLeave={() => setIsDragging(false)} onDrop={(event) => { event.preventDefault(); setIsDragging(false); chooseFile(event.dataTransfer.files?.[0]); }}><span className="drop-zone-icon"><Upload size={20}/></span><strong>Drop an image here or browse</strong><small>PNG, JPG, or WEBP · one image at a time</small><span className="drop-zone-choose">Choose image</span></button>}
       <input ref={fileInputRef} className="file-input-hidden" type="file" accept="image/*" capture="environment" onChange={(event) => { chooseFile(event.currentTarget.files?.[0]); event.currentTarget.value = ''; }}/>
       {uploadError && <p className="upload-error" role="alert">{uploadError}</p>}
       <div className="upload-actions">{onManualEntry && <Button onClick={onManualEntry}>Enter manually</Button>}<Button onClick={() => { void extract(); }} disabled={!fileName || extracting} variant="primary"><Sparkles size={16}/>{extracting ? 'Extracting…' : 'Extract drafts'}</Button></div>
@@ -1052,12 +1026,10 @@ function ScanPage({ fileName, setFileName, drafts, setDrafts, categories, curren
     </Modal.Content></Modal.Root>
     <Modal.Root opened={showImagePreview} onClose={() => setShowImagePreview(false)} unstyled><Modal.Overlay className="radix-dialog-overlay"/><Modal.Content classNames={{ content: "receipt-preview-dialog" }} transitionProps={{ transition: "fade" }}>
       <div className="receipt-preview-heading"><Modal.Title className="dialog-title">{fileName}</Modal.Title><button className="icon-button" type="button" aria-label="Close receipt preview" autoFocus onClick={() => setShowImagePreview(false)}><X size={17}/></button></div>
-      <div className="receipt-preview-body">{previewUrl && <img className="receipt-preview-full" src={previewUrl} alt="Full size preview of the selected receipt"/>}</div>
+      <div className="receipt-preview-body">{previewUrl && <Image className="receipt-preview-full" src={previewUrl} alt="Full size preview of the selected receipt" width={1600} height={1200} unoptimized/>}</div>
     </Modal.Content></Modal.Root>
   </div>;
 }
-/* eslint-enable @next/next/no-img-element */
-
 function ScanInstructions() {
   return <div className="scan-steps"><span className="section-kicker">HOW IT WORKS</span><div><b>1</b><p><strong>Add one image</strong><small>Receipt, order confirmation, or screenshot.</small></p></div><div><b>2</b><p><strong>Check the details</strong><small>Edit, confirm, or skip each draft.</small></p></div><div><b>3</b><p><strong>Only confirmed items stay</strong><small>The source image is discarded after extraction.</small></p></div><div className="scan-privacy-step"><b aria-hidden="true"><ShieldCheck size={15}/></b><p><strong>Your image is temporary</strong><small>Only drafts you confirm become transactions. Scanning sends your image to an external service. Pocket Buddy doesn’t save the image.</small></p></div></div>;
 }

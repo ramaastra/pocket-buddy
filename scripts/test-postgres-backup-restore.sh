@@ -64,6 +64,18 @@ gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Pocke
 recipient="$(gpg --batch --with-colons --list-keys backup-test@example.test | awk -F: '$1 == "fpr" { print $10; exit }')"
 [[ -n "$recipient" ]] || { echo 'could not create disposable GPG encryption key' >&2; exit 1; }
 
+invalid_backup_file="$temp_root/invalid-url.pgdump.gpg"
+if DATABASE_URL='not-a-postgresql-uri' \
+	PGHOST=127.0.0.1 PGPORT=5432 PGUSER=pocket_buddy PGPASSWORD=local_dev_only \
+	PGDATABASE="$source_db" PGSSLMODE=disable \
+	BACKUP_GPG_RECIPIENT="$recipient" BACKUP_FILE="$invalid_backup_file" \
+	scripts/backup-postgres.sh >"$temp_root/invalid-url.log" 2>&1; then
+	echo 'backup accepted a malformed DATABASE_URL and could fall back to inherited PG settings' >&2
+	exit 1
+fi
+[[ ! -e "$invalid_backup_file" ]] || { echo 'malformed DATABASE_URL created a backup artifact' >&2; exit 1; }
+echo 'PASS malformed DATABASE_URL is rejected without using inherited PG settings'
+
 docker build --file services/api/Dockerfile --tag "$api_image" services/api >/dev/null
 database_url="postgres://pocket_buddy:local_dev_only@127.0.0.1:5432/${source_db}?sslmode=disable"
 docker run --detach --name "$api_container" --network host \

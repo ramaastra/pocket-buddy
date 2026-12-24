@@ -26,7 +26,7 @@ trap 'rm -f "$temporary_file"' EXIT
 
 # Avoid putting a connection URI (and its password) in pg_dump's process args.
 # Decode libpq fields into shell-quoted exports held in this process only.
-eval "$(python3 - <<'PY'
+connection_exports="$(python3 - <<'PY'
 import os
 import shlex
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -47,7 +47,10 @@ if query.get('sslmode'):
 for key, value in fields.items():
     print('export ' + key + '=' + shlex.quote(value))
 PY
-)"
+)" || { echo 'could not parse DATABASE_URL; backup refused' >&2; exit 2; }
+[[ -n "$connection_exports" ]] || { echo 'DATABASE_URL parsing produced no connection settings; backup refused' >&2; exit 2; }
+eval "$connection_exports"
+unset connection_exports
 unset DATABASE_URL
 
 # The database archive is piped directly into GPG; plaintext never reaches disk.

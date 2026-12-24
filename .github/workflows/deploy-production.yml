@@ -3,7 +3,9 @@ name: Deploy production frontend
 on:
   push:
     branches:
+      - master
       - feat/production-deployment-readiness
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,9 +21,11 @@ jobs:
     if: >-
       vars.ENABLE_PRODUCTION_DEPLOYMENT == 'true' &&
       vars.ENABLE_RENDER_DEPLOY_HOOK == 'true' &&
-      github.ref == 'refs/heads/feat/production-deployment-readiness'
+      github.ref == format('refs/heads/{0}', vars.PRODUCTION_RELEASE_BRANCH || 'feat/production-deployment-readiness')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      RELEASE_BRANCH: ${{ vars.PRODUCTION_RELEASE_BRANCH || 'feat/production-deployment-readiness' }}
     steps:
       - name: Check out the exact protected release
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -38,12 +42,14 @@ jobs:
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_SHA: ${{ github.sha }}
           EVENT_PATH: ${{ github.event_path }}
+          RELEASE_BRANCH: ${{ env.RELEASE_BRANCH }}
         run: |
           set -euo pipefail
-          branch=feat/production-deployment-readiness
+          branch="$RELEASE_BRANCH"
           resolved_sha="$(python3 scripts/release_orchestration.py event \
             --event-path "$EVENT_PATH" --event-name "$EVENT_NAME" \
-            --repository "$RELEASE_REPOSITORY" --branch "$branch" | sed -n 's/^release_sha=//p')"
+            --repository "$RELEASE_REPOSITORY" --branch "$branch" \
+            --release-sha "$RELEASE_SHA" | sed -n 's/^release_sha=//p')"
           if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ || "$RELEASE_SHA" != "$resolved_sha" ]]; then
             echo 'release SHA must match the protected-branch push event' >&2
             exit 1
@@ -98,7 +104,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          branch=feat/production-deployment-readiness
+          branch="$RELEASE_BRANCH"
           git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
             "+refs/heads/$branch:refs/remotes/origin/$branch"
           if [[ "$RELEASE_SHA" != "$(git rev-parse "refs/remotes/origin/$branch")" ]]; then
@@ -150,7 +156,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          branch=feat/production-deployment-readiness
+          branch="$RELEASE_BRANCH"
           git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
             "+refs/heads/$branch:refs/remotes/origin/$branch"
           if [[ "$RELEASE_SHA" != "$(git rev-parse "refs/remotes/origin/$branch")" ]]; then
@@ -199,7 +205,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          branch=feat/production-deployment-readiness
+          branch="$RELEASE_BRANCH"
           check_branch_tip() {
             git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
               "+refs/heads/$branch:refs/remotes/origin/$branch"

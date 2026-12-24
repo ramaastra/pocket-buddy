@@ -5,7 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from release_orchestration import expected_api_revision, release_plan, release_sha_from_event, required_checks_state
+from release_orchestration import (
+    active_release_branch,
+    expected_api_revision,
+    release_plan,
+    release_sha_from_event,
+    required_checks_state,
+)
 
 
 SHA_A = "a" * 40
@@ -35,6 +41,25 @@ class ReleaseOrchestrationTests(unittest.TestCase):
             release_sha_from_event(self.push_event(repository={"full_name": "fork/pocket-buddy"}), "push", REPOSITORY, BRANCH)
         with self.assertRaisesRegex(ValueError, "unsupported"):
             release_sha_from_event(self.push_event(), "workflow_run", REPOSITORY, BRANCH)
+
+    def test_single_active_branch_defaults_to_legacy_and_can_switch_to_master(self):
+        self.assertEqual(active_release_branch(None), BRANCH)
+        self.assertEqual(active_release_branch("master"), "master")
+        with self.assertRaisesRegex(ValueError, "must be master"):
+            active_release_branch("feature/untrusted")
+        self.assertEqual(
+            release_sha_from_event(self.push_event(), "push", REPOSITORY, BRANCH, SHA_A), SHA_A
+        )
+        with self.assertRaisesRegex(ValueError, "match"):
+            release_sha_from_event(self.push_event(), "push", REPOSITORY, BRANCH, SHA_B)
+
+    def test_manual_dispatch_requires_the_selected_protected_branch_and_exact_sha(self):
+        event = {"ref": "master", "repository": {"full_name": REPOSITORY}}
+        self.assertEqual(release_sha_from_event(event, "workflow_dispatch", REPOSITORY, "master", SHA_A), SHA_A)
+        with self.assertRaisesRegex(ValueError, "protected production branch"):
+            release_sha_from_event(event, "workflow_dispatch", REPOSITORY, BRANCH, SHA_A)
+        with self.assertRaisesRegex(ValueError, "full lowercase"):
+            release_sha_from_event(event, "workflow_dispatch", REPOSITORY, "master", "bad")
 
     def test_successful_release_plan_requires_successful_gate_results(self):
         sha = release_sha_from_event(self.push_event(), "push", REPOSITORY, BRANCH)
