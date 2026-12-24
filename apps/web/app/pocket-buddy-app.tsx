@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { ApiError, apiRequest, apiUpload } from './api';
+import { AccountRequestGeneration, shouldShowAccountLoading } from './account-loading';
 import { withBudgetSpending } from './budget-spending';
 import { avatarInitial, type Session } from './session';
 import { getUILanguage, translateUI, useLocalizedDocument, type Language } from './i18n';
@@ -481,23 +482,39 @@ export default function PocketBuddyApp() {
   const [session, setSession] = useState<Session | null>(null);
   const sessionRef = useRef<Session | null>(null);
   sessionRef.current = session;
+  const sessionRestoreGeneration = useRef(0);
+  const [accountRequestGeneration] = useState(() => new AccountRequestGeneration());
+  const [accountUserId, setAccountUserId] = useState<string | null>(null);
   const demoSnapshot = useRef<DemoState | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
   const [accountLoading, setAccountLoading] = useState(false);
+  const [accountLoadAttempt, setAccountLoadAttempt] = useState(0);
   const [dataMode, setDataMode] = useState<'demo' | 'account' | null>(null);
   const data = useMemo(() => dataMode === 'demo' ? { ...storedData, budgets: withBudgetSpending(storedData.budgets, storedData.transactions, storedData.categories, new Date()) } : storedData, [storedData, dataMode]);
   const language: Language = data.language === 'id' ? 'id' : 'en';
   useLocalizedDocument(language);
   const [accountError, setAccountError] = useState('');
   const [sessionError, setSessionError] = useState('');
-  const restoreSession = useCallback(async () => {
+  const commitSession = useCallback((next: Session | null) => {
+    sessionRestoreGeneration.current += 1;
+    setSession(next);
+    setSessionReady(true);
     setSessionError('');
-    try { setSession(await apiRequest<Session>('/auth/me')); }
+  }, []);
+  const restoreSession = useCallback(async () => {
+    const generation = ++sessionRestoreGeneration.current;
+    setSessionError('');
+    try {
+      const restored = await apiRequest<Session>('/auth/me');
+      if (generation !== sessionRestoreGeneration.current) return;
+      setSession(restored);
+    }
     catch (error) {
+      if (generation !== sessionRestoreGeneration.current) return;
       if (error instanceof ApiError && error.status === 401) setSession(null);
       else { setSessionError('Could not check your sign-in status. Check your connection and retry.'); return; }
     }
-    setSessionReady(true);
+    if (generation === sessionRestoreGeneration.current) setSessionReady(true);
   }, []);
   useEffect(() => { void restoreSession(); }, [restoreSession]);
   async function loadAccount(current: Session) {
@@ -523,15 +540,25 @@ export default function PocketBuddyApp() {
   async function refreshAccount(current: Session) { const account = await loadAccount(current); if (sessionRef.current?.user.id === current.user.id) setData(account); }
   useEffect(() => {
     if (!sessionReady) return;
-    let cancelled = false;
+    const request = accountRequestGeneration.begin();
     if (!session) {
+      setAccountUserId(null);
       try { const saved = localStorage.getItem(STORE_KEY); const demo = saved ? { ...seed, ...JSON.parse(saved) } : seed; demoSnapshot.current = demo; setData(demo); } catch { demoSnapshot.current = seed; setData(seed); }
-      setDataMode('demo'); setAccountError(''); setAccountLoading(false); return;
+      setDataMode('demo'); setAccountError(''); setAccountLoading(false); return () => request.cancel();
     }
-    setDataMode(null); setData(emptyAccount); setAccountLoading(true); setAccountError('');
-    loadAccount(session).then((account) => { if (!cancelled) { setData(account); setDataMode('account'); } }).catch((error) => { if (!cancelled) setAccountError(error instanceof Error && error.message.includes('currency') ? error.message : 'Could not load your account data. Reload to try again.'); }).finally(() => { if (!cancelled) setAccountLoading(false); });
-    return () => { cancelled = true; };
-  }, [sessionReady, session?.user.id]);
+    setAccountUserId(null); setDataMode(null); setData(emptyAccount); setAccountLoading(true); setAccountError('');
+    loadAccount(session).then((account) => {
+      if (request.isCurrent() && sessionRef.current?.user.id === session.user.id) {
+        setData(account); setAccountUserId(session.user.id); setDataMode('account');
+      }
+    }).catch((error) => {
+      if (request.isCurrent() && sessionRef.current?.user.id === session.user.id) {
+        if (error instanceof ApiError && error.status === 401) commitSession(null);
+        else setAccountError(error instanceof Error && error.message.includes('currency') ? error.message : 'Could not load your account data. Reload to try again.');
+      }
+    }).finally(() => { if (request.isCurrent()) setAccountLoading(false); });
+    return () => request.cancel();
+  }, [sessionReady, session?.user.id, accountLoadAttempt, commitSession]);
   const { params: listParams, update: updateList } = useListQuery();
   const search = listParams.get('q') || '';
   const setSearch = (value: string) => updateList({ q: value }, true);
@@ -712,17 +739,17 @@ export default function PocketBuddyApp() {
     if (!session) { replaceRoute('/sign-in'); return; }
     try {
       await apiRequest('/auth/logout', {}, session.csrfToken);
-      setSession(null);
+      commitSession(null);
       setNotice('Signed out');
       replaceRoute('/sign-in');
     } catch { setNotice('Could not sign out. Try again.'); }
   }
 
-  if (authPage) return <div className="auth-screen"><RouteProgress active={routePending}/><Link className="wordmark" href="/"><BrandMark/>pocket buddy</Link><AuthContent key={pathname} path={pathname} go={navigate} goBack={goBack} notify={setNotice} setSession={setSession}/>{notice && <div className="toast">{notice}</div>}{discardDialog}</div>;
+  if (authPage) return <div className="auth-screen"><RouteProgress active={routePending}/><Link className="wordmark" href="/"><BrandMark/>pocket buddy</Link><AuthContent key={pathname} path={pathname} go={navigate} goBack={goBack} notify={setNotice} setSession={commitSession}/>{notice && <div className="toast">{notice}</div>}{discardDialog}</div>;
 
   if (sessionError) return <div className="auth-screen"><Card><p role="alert">{sessionError}</p><Button onClick={() => void restoreSession()}>Retry</Button></Card></div>;
-  if (!sessionReady || (session && (accountLoading || (!accountError && dataMode !== 'account'))) || (!session && dataMode !== 'demo')) return <AccountLoading/>;
-  if (session && accountError) return <div className="auth-screen"><Card><p role="alert">{accountError}</p><Button onClick={signOut}>Sign out</Button>{notice && <p role="alert">{notice}</p>}</Card></div>;
+  if (shouldShowAccountLoading({ sessionReady, loading: accountLoading, sessionUserId: session?.user.id ?? null, accountUserId, dataMode, hasError: Boolean(session && accountError) })) return <AccountLoading/>;
+  if (session && accountError) return <div className="auth-screen"><Card><p role="alert">{accountError}</p><Button onClick={() => setAccountLoadAttempt((attempt) => attempt + 1)}>Retry</Button><Button onClick={signOut}>Sign out</Button>{notice && <p role="alert">{notice}</p>}</Card></div>;
   const navItem = nav.find((item) => item.href === pathname || (item.href !== '/' && pathname.startsWith(item.href)));
   return <div className="app-frame"><RouteProgress active={routePending}/>{discardDialog}
     <aside className="app-sidebar">
@@ -753,7 +780,7 @@ export default function PocketBuddyApp() {
         {pathname === '/categories/new' && <CategoryForm categories={data.categories} add={addCategory}/>}
         {parts[0] === 'categories' && parts[1] && parts[1] !== 'new' && !parts[2] && ready && (data.categories.find((c) => c.id === parts[1]) ? <CategoryForm key={parts[1]} categories={data.categories} editing={data.categories.find((c) => c.id === parts[1])} deleteContext={{ budgets: data.budgets, transactions: data.transactions, deletedTransactions: data.deleted, schedules: data.schedules, remove: (id) => { void removeCategory(id); if (!session) navigate('/categories'); } }} add={(name, kind, parent, icon, color) => updateCategory(parts[1], name, kind, parent, icon, color)}/> : <Card><Empty title="Category not found" detail="It may have been removed." action={<Button onClick={() => goBack('/categories')}>Back</Button>}/></Card>)}
         {pathname === '/settings' && <SettingsPage data={data} account={Boolean(session)} save={async (updates) => { if (session) { const next = { ...data, ...updates }; try { await apiRequest('/settings', { currency: next.currency, locale: next.language === 'id' ? 'id-ID' : 'en', openingBalance: next.openingBalance, transactionEntryDefault: next.transactionEntryDefault ?? 'manual' }, session.csrfToken, 'PUT'); if (sessionRef.current?.user.id === session.user.id) setData(next); setNotice('Settings saved'); } catch { setNotice('Could not save settings'); } return; } setData((old) => ({ ...old, ...updates })); setNotice('Settings saved'); }}/ >}
-        {pathname === '/settings/account' && <AccountSettings session={session} onSaveName={async (name) => { if (!session) return; await apiRequest('/profile', { name }, session.csrfToken, 'PUT'); setSession({ ...session, user: { ...session.user, name } }); setNotice('Name saved'); }} onSignOut={signOut} onDelete={async (password) => { if (!session) return; await apiRequest('/auth/account', { password }, session.csrfToken, 'DELETE'); setSession(null); setNotice('Account deleted'); navigate('/sign-in'); }}/>}
+        {pathname === '/settings/account' && <AccountSettings session={session} onSaveName={async (name) => { if (!session) return; await apiRequest('/profile', { name }, session.csrfToken, 'PUT'); commitSession({ ...session, user: { ...session.user, name } }); setNotice('Name saved'); }} onSignOut={signOut} onDelete={async (password) => { if (!session) return; await apiRequest('/auth/account', { password }, session.csrfToken, 'DELETE'); commitSession(null); setNotice('Account deleted'); navigate('/sign-in'); }}/>}
         {!['/', '/transactions', '/transactions/new', '/transactions/recently-deleted', '/budgets', '/budgets/new', '/recurring', '/recurring/new', '/categories', '/categories/new', '/settings', '/settings/account'].includes(pathname) && !(parts[0] === 'transactions' && parts[1] && !parts[2]) && !(parts[0] === 'budgets' && parts[1]) && !(parts[0] === 'recurring' && parts[1]) && !(parts[0] === 'categories' && parts[1] && !parts[2]) && <Card><Empty title="That page is still on the map" detail="Head back to your overview." action={<Button href="/" variant="primary">Go to overview</Button>}/></Card>}
       </main>
     </div>
