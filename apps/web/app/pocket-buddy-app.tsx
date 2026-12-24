@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import Image from 'next/image';
 import { ApiError, apiRequest, apiUpload } from './api';
+import { AccountRequestGeneration, shouldShowAccountLoading } from './account-loading';
 import { avatarInitial, type Session } from './session';
 import { getPageTitle } from './document-title';
 import { currencyDigits, currencySymbol, formatAmountInput, formatMoney, inputToMinor, isSupportedCurrency, minorToInput } from './money';
@@ -376,10 +377,14 @@ export default function PocketBuddyApp() {
   const [session, setSession] = useState<Session | null>(null);
   const sessionRef = useRef<Session | null>(null);
   sessionRef.current = session;
+  const sessionRestoreGeneration = useRef(0);
+  const [accountRequestGeneration] = useState(() => new AccountRequestGeneration());
+  const [accountUserId, setAccountUserId] = useState<string | null>(null);
   const demoActivityInterval = useRef(60_000);
   const lastDemoActivitySignal = useRef<number | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
   const [accountLoading, setAccountLoading] = useState(false);
+  const [accountLoadAttempt, setAccountLoadAttempt] = useState(0);
   const [dataMode, setDataMode] = useState<'account' | null>(null);
   const data = storedData;
   const language: Language = data.language === 'id' ? 'id' : 'en';
@@ -388,23 +393,36 @@ export default function PocketBuddyApp() {
   const [sessionError, setSessionError] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
   const [demoExpiredNotice, setDemoExpiredNotice] = useState(false);
+  const commitSession = useCallback((next: Session | null) => {
+    sessionRestoreGeneration.current += 1;
+    setSession(next);
+    setSessionReady(true);
+    setSessionError('');
+  }, []);
   useEffect(() => {
-    const expired = () => { setDemoExpiredNotice(true); setSession(null); setData(emptyAccount); setDataMode(null); replaceRoute('/sign-in?demoExpired=1'); };
+    const expired = () => { setDemoExpiredNotice(true); commitSession(null); setData(emptyAccount); setDataMode(null); replaceRoute('/sign-in?demoExpired=1'); };
     window.addEventListener('pocket-buddy-demo-expired', expired);
     return () => window.removeEventListener('pocket-buddy-demo-expired', expired);
-  }, [replaceRoute]);
+  }, [commitSession, replaceRoute]);
   const restoreSession = useCallback(async () => {
+    const generation = ++sessionRestoreGeneration.current;
     setSessionError('');
-    try { setSession(await apiRequest<Session>('/auth/me')); setDemoExpiredNotice(false); }
+    try {
+      const restored = await apiRequest<Session>('/auth/me');
+      if (generation !== sessionRestoreGeneration.current) return;
+      setSession(restored);
+      setDemoExpiredNotice(false);
+    }
     catch (error) {
+      if (generation !== sessionRestoreGeneration.current) return;
       if (error instanceof ApiError && error.status === 401) {
         setSession(null);
-        if (error.code === 'demo_expired') { setDemoExpiredNotice(true); replaceRoute('/sign-in?demoExpired=1'); }
+        if (error.code === 'demo_expired') setDemoExpiredNotice(true);
       }
       else { setSessionError('Could not check your sign-in status. Check your connection and retry.'); return; }
     }
-    setSessionReady(true);
-  }, [replaceRoute]);
+    if (generation === sessionRestoreGeneration.current) setSessionReady(true);
+  }, []);
   useEffect(() => { void restoreSession(); }, [restoreSession]);
   useEffect(() => {
     if (!session || session.user.accountType !== 'demo') return;
@@ -449,27 +467,39 @@ export default function PocketBuddyApp() {
     const occurrences: Schedule[] = recurringResult.occurrences.map((o) => ({ id: o.id, occurrenceId: o.id, name: o.description, category: apiCategories.find((c) => c.id === o.categoryId)?.name || '', kind: o.kind, amount: o.amount, cadence: scheduleRows.find((s) => s.id === o.scheduleId)?.cadence || 'Monthly', nextDate: o.date, pending: true, merchant: o.merchant, note: o.note }));
     return { ...emptyAccount, schedules: scheduleRows, occurrences, openingBalance: settings.openingBalance, currency: settings.currency, language: settings.locale === 'id-ID' ? 'id' as const : 'en' as const, transactionEntryDefault: settings.transactionEntryDefault, categories, transactions: active.map((t) => fromApiTransaction(t, apiCategories)), deleted: deleted.map((t) => ({ ...fromApiTransaction(t, apiCategories), deletedAt: (t.deletedAt || '').slice(0, 10) })), budgets: (budgetResult.budgets ?? []).map((b) => ({ id: b.id, category: apiCategories.find((c) => c.id === b.categoryId && c.kind === 'expense')?.name || '', limit: b.amount, period: b.period === 'weekly' ? 'Weekly' as const : 'Monthly' as const, spent: b.spent })) };
   }
-  async function refreshAccount(current: Session) { const account = await loadAccount(current); if (sessionRef.current?.user.id === current.user.id) setData(account); }
+  async function refreshAccount(current: Session) {
+    const request = accountRequestGeneration.begin();
+    const account = await loadAccount(current);
+    if (request.isCurrent() && sessionRef.current?.user.id === current.user.id) {
+      setData(account); setAccountUserId(current.user.id); setDataMode('account');
+    }
+  }
+  const authPage = ['/sign-in', '/sign-up', '/verify-email', '/forgot-password', '/reset-password'].includes(pathname);
   useEffect(() => {
     if (!sessionReady) return;
-    let cancelled = false;
+    const request = accountRequestGeneration.begin();
     if (!session) {
-      setData(emptyAccount); setDataMode(null); setAccountError(''); setAccountLoading(false);
-      if (!['/sign-in', '/sign-up', '/verify-email', '/forgot-password', '/reset-password'].includes(pathname)) replaceRoute(demoExpiredNotice ? '/sign-in?demoExpired=1' : '/sign-in');
-      return;
+      setAccountUserId(null); setData(emptyAccount); setDataMode(null); setAccountError(''); setAccountLoading(false);
+      return () => request.cancel();
     }
-    setDataMode(null); setData(emptyAccount); setAccountLoading(true); setAccountError('');
-    loadAccount(session).then((account) => { if (!cancelled) { setData(account); setDataMode('account'); } }).catch((error) => {
-      if (cancelled) return;
+    setAccountUserId(null); setDataMode(null); setData(emptyAccount); setAccountLoading(true); setAccountError('');
+    loadAccount(session).then((account) => {
+      if (request.isCurrent() && sessionRef.current?.user.id === session.user.id) {
+        setData(account); setAccountUserId(session.user.id); setDataMode('account');
+      }
+    }).catch((error) => {
+      if (!request.isCurrent() || sessionRef.current?.user.id !== session.user.id) return;
       if (error instanceof ApiError && error.status === 401) {
-        setSession(null);
-        if (error.code === 'demo_expired') { setDemoExpiredNotice(true); replaceRoute('/sign-in?demoExpired=1'); }
-        else replaceRoute('/sign-in');
+        setDemoExpiredNotice(error.code === 'demo_expired');
+        commitSession(null);
       } else setAccountError(error instanceof Error && error.message.includes('currency') ? error.message : 'Could not load your account data. Reload to try again.');
-    }).finally(() => { if (!cancelled) setAccountLoading(false); });
-    return () => { cancelled = true; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- Reload account data only when readiness or session identity changes; profile-name updates do not need another load.
-  }, [sessionReady, session?.user.id, pathname, replaceRoute, demoExpiredNotice]);
+    }).finally(() => { if (request.isCurrent()) setAccountLoading(false); });
+    return () => request.cancel();
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- Reload account data only for readiness, identity, or explicit retry; profile updates do not need a reload.
+  }, [sessionReady, session?.user.id, accountLoadAttempt, accountRequestGeneration, commitSession]);
+  useEffect(() => {
+    if (sessionReady && !session && !authPage) replaceRoute(demoExpiredNotice ? '/sign-in?demoExpired=1' : '/sign-in');
+  }, [sessionReady, session, authPage, demoExpiredNotice, replaceRoute]);
   const { params: listParams, update: updateList } = useListQuery();
   const search = listParams.get('q') || '';
   const setSearch = (value: string) => updateList({ q: value }, true);
@@ -524,7 +554,6 @@ export default function PocketBuddyApp() {
   const expenseTotal = monthTransactions.filter((t) => t.kind === 'expense').reduce((sum, t) => sum + t.amount, 0);
   const cash = data.openingBalance + throughMonthTransactions.reduce((sum, t) => sum + (t.kind === 'income' ? t.amount : -t.amount), 0);
   const parts = pathname.split('/').filter(Boolean);
-  const authPage = ['/sign-in', '/sign-up', '/verify-email', '/forgot-password', '/reset-password'].includes(pathname);
   useEffect(() => { if (sessionReady && session && authPage) replaceRoute('/'); }, [sessionReady, session, authPage, replaceRoute]);
   const skipOccurrence = (id: string) => { if (session) { void apiRequest(`/recurring/occurrences/${id}/skip`, {}, session.csrfToken).then(() => refreshAccount(session)).then(() => setNotice('Occurrence skipped')).catch(() => setNotice('Could not skip occurrence')); return; } setData((old) => ({ ...old, schedules: old.schedules.map((s) => s.id === id ? { ...s, pending: false } : s) })); setNotice('Occurrence skipped'); };
   const confirmOccurrence = async (item: Schedule) => {
@@ -650,7 +679,7 @@ export default function PocketBuddyApp() {
     if (!session) { replaceRoute('/sign-in'); return; }
     try {
       await apiRequest('/auth/logout', {}, session.csrfToken);
-      setDemoExpiredNotice(false); setSession(null);
+      setDemoExpiredNotice(false); commitSession(null);
       setNotice('Signed out');
       replaceRoute('/sign-in');
     } catch { setNotice('Could not sign out. Try again.'); }
@@ -666,10 +695,11 @@ export default function PocketBuddyApp() {
   }
 
   if (sessionError) return <div className="auth-screen"><Card><p role="alert">{sessionError}</p><Button onClick={() => void restoreSession()}>Retry</Button></Card></div>;
-  if (authPage) return <div className="auth-screen"><RouteProgress active={routePending}/><Link className="wordmark" href="/"><BrandMark/>pocket buddy</Link><AuthContent key={pathname} path={pathname} demoExpired={demoExpiredNotice || searchParams.get('demoExpired') === '1'} go={navigate} goBack={goBack} notify={setNotice} setSession={setSession} onAuthenticated={() => setDemoExpiredNotice(false)}/>{notice && <div className="toast">{notice}</div>}{discardDialog}</div>;
+  if (authPage) return <div className="auth-screen"><RouteProgress active={routePending}/><Link className="wordmark" href="/"><BrandMark/>pocket buddy</Link><AuthContent key={pathname} path={pathname} demoExpired={demoExpiredNotice || searchParams.get('demoExpired') === '1'} go={navigate} goBack={goBack} notify={setNotice} setSession={commitSession} onAuthenticated={() => setDemoExpiredNotice(false)}/>{notice && <div className="toast">{notice}</div>}{discardDialog}</div>;
 
-  if (!sessionReady || (session && (accountLoading || (!accountError && dataMode !== 'account'))) || !session) return <AccountLoading/>;
-  if (session && accountError) return <div className="auth-screen"><Card><p role="alert">{accountError}</p><Button onClick={signOut}>Sign out</Button>{notice && <p role="alert">{notice}</p>}</Card></div>;
+  if (shouldShowAccountLoading({ sessionReady, loading: accountLoading, sessionUserId: session?.user.id ?? null, accountUserId, dataMode, hasError: Boolean(session && accountError) })) return <AccountLoading/>;
+  if (session && accountError) return <div className="auth-screen"><Card><p role="alert">{accountError}</p><Button onClick={() => setAccountLoadAttempt((attempt) => attempt + 1)}>Retry</Button><Button onClick={signOut}>Sign out</Button>{notice && <p role="alert">{notice}</p>}</Card></div>;
+  if (!session) return <AccountLoading/>;
   const navItem = nav.find((item) => item.href === pathname || (item.href !== '/' && pathname.startsWith(item.href)));
   return <div className="app-frame"><RouteProgress active={routePending}/>{discardDialog}
     <aside className="app-sidebar">
@@ -701,7 +731,7 @@ export default function PocketBuddyApp() {
         {pathname === '/categories/new' && <CategoryForm categories={data.categories} add={addCategory}/>}
         {parts[0] === 'categories' && parts[1] && parts[1] !== 'new' && !parts[2] && ready && (data.categories.find((c) => c.id === parts[1]) ? <CategoryForm key={parts[1]} categories={data.categories} editing={data.categories.find((c) => c.id === parts[1])} deleteContext={{ budgets: data.budgets, transactions: data.transactions, deletedTransactions: data.deleted, schedules: data.schedules, remove: (id) => { void removeCategory(id); if (!session) navigate('/categories'); } }} add={(name, kind, parent, icon, color) => updateCategory(parts[1], name, kind, parent, icon, color)}/> : <Card><Empty title="Category not found" detail="It may have been removed." action={<Button onClick={() => goBack('/categories')}>Back</Button>}/></Card>)}
         {pathname === '/settings' && <SettingsPage data={data} save={async (updates) => { if (session) { const next = { ...data, ...updates }; try { await apiRequest('/settings', { currency: next.currency, locale: next.language === 'id' ? 'id-ID' : 'en', openingBalance: next.openingBalance, transactionEntryDefault: next.transactionEntryDefault ?? 'manual' }, session.csrfToken, 'PUT'); if (sessionRef.current?.user.id === session.user.id) setData(next); setNotice('Settings saved'); } catch { setNotice('Could not save settings'); } return; } setData((old) => ({ ...old, ...updates })); setNotice('Settings saved'); }}/ >}
-        {pathname === '/settings/account' && <AccountSettings session={session} onSaveName={async (name) => { if (!session) return; await apiRequest('/profile', { name }, session.csrfToken, 'PUT'); setSession({ ...session, user: { ...session.user, name } }); setNotice('Name saved'); }} onSignOut={signOut} onDelete={async (password) => { if (!session) return; await apiRequest('/auth/account', { password }, session.csrfToken, 'DELETE'); setSession(null); setNotice('Account deleted'); navigate('/sign-in'); }}/>}
+        {pathname === '/settings/account' && <AccountSettings session={session} onSaveName={async (name) => { if (!session) return; await apiRequest('/profile', { name }, session.csrfToken, 'PUT'); commitSession({ ...session, user: { ...session.user, name } }); setNotice('Name saved'); }} onSignOut={signOut} onDelete={async (password) => { if (!session) return; await apiRequest('/auth/account', { password }, session.csrfToken, 'DELETE'); commitSession(null); setNotice('Account deleted'); navigate('/sign-in'); }}/>}
         {!['/', '/transactions', '/transactions/new', '/transactions/recently-deleted', '/budgets', '/budgets/new', '/recurring', '/recurring/new', '/categories', '/categories/new', '/settings', '/settings/account'].includes(pathname) && !(parts[0] === 'transactions' && parts[1] && !parts[2]) && !(parts[0] === 'budgets' && parts[1]) && !(parts[0] === 'recurring' && parts[1]) && !(parts[0] === 'categories' && parts[1] && !parts[2]) && <Card><Empty title="That page is still on the map" detail="Head back to your overview." action={<Button href="/" variant="primary">Go to overview</Button>}/></Card>}
       </main>
     </div>
