@@ -14,15 +14,31 @@ from typing import Any
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REQUIRED_CHECKS = ("Quality gates", "Secret scan")
+LEGACY_PRODUCTION_BRANCH = "feat/production-deployment-readiness"
+RELEASE_BRANCHES = (LEGACY_PRODUCTION_BRANCH, "master")
 
 
-def release_sha_from_event(payload: dict[str, Any], event_name: str, repository: str, branch: str) -> str:
-    if event_name != "push":
+def active_release_branch(configured_branch: str | None) -> str:
+    """Resolve the one authorized production branch, defaulting to today's branch."""
+    branch = configured_branch or LEGACY_PRODUCTION_BRANCH
+    if branch not in RELEASE_BRANCHES:
+        raise ValueError("production release branch must be master or the current production branch")
+    return branch
+
+
+def release_sha_from_event(
+    payload: dict[str, Any], event_name: str, repository: str, branch: str, release_sha: str | None = None
+) -> str:
+    if event_name not in ("push", "workflow_dispatch"):
         raise ValueError(f"unsupported release event: {event_name}")
     event_repository = (payload.get("repository") or {}).get("full_name")
-    if payload.get("ref") != f"refs/heads/{branch}" or event_repository != repository:
+    event_ref = payload.get("ref")
+    valid_refs = (f"refs/heads/{branch}", branch) if event_name == "workflow_dispatch" else (f"refs/heads/{branch}",)
+    if event_ref not in valid_refs or event_repository != repository:
         raise ValueError("release source must be a push from this repository's protected production branch")
-    sha = payload.get("after", "")
+    sha = payload.get("after", "") if event_name == "push" else release_sha
+    if event_name == "push" and release_sha is not None and sha != release_sha:
+        raise ValueError("release revision must match the protected-branch push event")
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         raise ValueError("release revision must be a full lowercase 40-character SHA")
     return sha
@@ -79,6 +95,7 @@ def main() -> int:
     event_parser.add_argument("--event-name", required=True)
     event_parser.add_argument("--repository", required=True)
     event_parser.add_argument("--branch", required=True)
+    event_parser.add_argument("--release-sha")
     checks_parser = commands.add_parser("checks")
     checks_parser.add_argument("--file", required=True)
     plan_parser = commands.add_parser("plan")
@@ -90,7 +107,8 @@ def main() -> int:
     try:
         if args.command == "event":
             payload = json.loads(Path(args.event_path).read_text())
-            print(f"release_sha={release_sha_from_event(payload, args.event_name, args.repository, args.branch)}")
+            branch = active_release_branch(args.branch)
+            print(f"release_sha={release_sha_from_event(payload, args.event_name, args.repository, branch, args.release_sha)}")
         elif args.command == "checks":
             payload = json.loads(Path(args.file).read_text())
             state, message = required_checks_state(payload.get("check_runs", []))

@@ -15,10 +15,19 @@ class ProductionReleaseWorkflowTests(unittest.TestCase):
     def test_deployment_waits_for_required_ci_checks_without_render_check_cycle(self):
         self.assertIn("  push:", self.text)
         self.assertNotIn("workflow_run:", self.text)
-        self.assertNotIn("workflow_dispatch:", self.text)
+        self.assertIn("  workflow_dispatch:", self.text)
         self.assertIn("vars.ENABLE_PRODUCTION_DEPLOYMENT == 'true'", self.text)
         self.assertIn("vars.ENABLE_RENDER_DEPLOY_HOOK == 'true'", self.text)
+        self.assertIn("vars.PRODUCTION_RELEASE_BRANCH || 'feat/production-deployment-readiness'", self.text)
+        self.assertIn("- master", self.text)
+        self.assertIn("RELEASE_BRANCH", self.text)
         self.assertIn("checks: read", self.text)
+
+    def test_master_dispatch_is_gated_until_default_branch_cutover(self):
+        self.assertIn("workflow_dispatch:", self.text)
+        self.assertIn("RELEASE_BRANCH: ${{ vars.PRODUCTION_RELEASE_BRANCH || 'feat/production-deployment-readiness' }}", self.text)
+        self.assertIn("github.ref == format('refs/heads/{0}', vars.PRODUCTION_RELEASE_BRANCH || 'feat/production-deployment-readiness')", self.text)
+        self.assertIn("workflow_dispatch is available only after", self.runbook)
 
     def test_successful_ci_gates_precede_single_render_trigger_and_cloudflare(self):
         gates = self.text.index("Verify Quality gates and Secret scan")

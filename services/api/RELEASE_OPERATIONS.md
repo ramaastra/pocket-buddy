@@ -9,9 +9,10 @@ frontend workflow's check for the same commit.
 
 The owner-approved configuration is:
 
-- Render Auto-Deploy: **Off** for
-  `feat/production-deployment-readiness`. This prevents a deployment workflow
-  check from blocking the API deploy it awaits.
+- Render Auto-Deploy: **Off** for the one service tracked by the active
+  production release branch. This prevents a deployment workflow check from
+  blocking the API deploy it awaits. During branch migration, Render must
+  track the same branch selected by `PRODUCTION_RELEASE_BRANCH`.
 - Render Blueprint Auto Sync: **disabled**. Keep it disabled while the
   checked-in `render.yaml` sets `autoDeployTrigger: off`; a Blueprint sync can
   apply that value to the dashboard service.
@@ -57,8 +58,10 @@ deploy-hook ref only if the running API reports a different revision.
   database migration compatibility before rolling application code back. Do
   not automatically reverse a production migration.
 
-The production workflow is push-triggered; it does not use `workflow_run` or
-`workflow_dispatch`, so it has no default-branch bootstrap dependency. For
-recovery after an ambiguous hook failure, inspect Render Events before
+The workflow accepts protected-branch pushes and, after its definition exists
+on default `master`, owner-triggered `workflow_dispatch`. Repository variable
+`PRODUCTION_RELEASE_BRANCH` selects exactly one authorized branch; it defaults
+to `feat/production-deployment-readiness` until the owner completes cutover.
+For recovery after an ambiguous hook failure, inspect Render Events before
 re-running failed jobs because a request might have reached Render before the
 runner timed out. The workflow always rejects stale production SHAs.
