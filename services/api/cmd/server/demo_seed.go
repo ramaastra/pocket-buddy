@@ -2,48 +2,11 @@ package main
 
 import (
 	"fmt"
-	"net/mail"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
-
-// seedDemoAccount provisions a separate, database-backed sample account once.
-// Existing accounts are never reset, even when the configured email matches.
-func seedDemoAccount(db *gorm.DB, email, password string) error {
-	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" && password == "" {
-		return nil
-	}
-	address, err := mail.ParseAddress(email)
-	if err != nil || address.Address != email || strings.ContainsAny(email, "\r\n") || len(email) > 254 || len(password) < 12 || len(password) > 128 {
-		return fmt.Errorf("demo account configuration is invalid")
-	}
-	passwordHash, err := hashPassword(password)
-	if err != nil {
-		return fmt.Errorf("hash demo account password")
-	}
-	userID := uuid.NewString()
-	verifiedAt := time.Now().UTC()
-	user := authUser{
-		ID: userID, Email: email, Name: "Demo Account", EmailVerifiedAt: &verifiedAt,
-		PasswordHash: passwordHash, Currency: "IDR", Locale: "en",
-		Opening: 5_000_000, TransactionEntryDefault: "manual",
-	}
-	return db.Transaction(func(tx *gorm.DB) error {
-		result := tx.Table("users").Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "email"}}, DoNothing: true}).Create(&user)
-		if result.Error != nil {
-			return fmt.Errorf("create demo account")
-		}
-		if result.RowsAffected == 0 {
-			return nil
-		}
-		return insertDemoData(tx, userID, time.Now().UTC())
-	})
-}
 
 func insertDemoData(tx *gorm.DB, userID string, today time.Time) error {
 	type demoCategory struct {

@@ -15,8 +15,9 @@ test('successful account initialization removes the account loading screen', () 
 });
 
 test('ordinary pathname navigation cannot restart account initialization', () => {
-  assert.match(app, /\}, \[sessionReady, session\?\.user\.id, accountLoadAttempt, commitSession\]\);/);
-  assert.doesNotMatch(app, /\}, \[[^\]]*pathname[^\]]*accountLoadAttempt[^\]]*\]\);/);
+  assert.match(app, /\}, \[sessionReady, session\?\.user\.id, accountLoadAttempt, accountRequestGeneration, commitSession\]\);/);
+  const dependencies = app.match(/\}, \[sessionReady, session\?\.user\.id, accountLoadAttempt, accountRequestGeneration, commitSession\]\);/)?.[0] || '';
+  assert.doesNotMatch(dependencies, /pathname/);
   assert.equal(shouldShowAccountLoading({ sessionReady: true, loading: false, sessionUserId: 'user-a', accountUserId: 'user-a', dataMode: 'account', hasError: false }), false);
 });
 
@@ -34,8 +35,8 @@ test('navigation cannot repeat account initialization requests', () => {
   assert.match(app, /refreshAccount\(current: Session\)/);
 });
 
-test('sign out clears account state before demo data becomes available', () => {
-  assert.match(app, /setAccountUserId\(null\);\s*try \{ const saved = localStorage\.getItem/);
+test('sign out clears account state before another account can become available', () => {
+  assert.match(app, /setAccountUserId\(null\); setData\(emptyAccount\); setDataMode\(null\)/);
   assert.equal(accountBelongsToSession('user-a', null), false);
   assert.equal(shouldShowAccountLoading({ sessionReady: true, loading: false, sessionUserId: null, accountUserId: 'user-a', dataMode: 'account', hasError: false }), true);
 });
@@ -46,9 +47,9 @@ test('a different authenticated user cannot see the previous account data', () =
   assert.equal(shouldShowAccountLoading({ sessionReady: true, loading: false, sessionUserId: 'user-b', accountUserId: 'user-b', dataMode: 'account', hasError: false }), false);
 });
 
-test('expired restored sessions return to the unsigned demo', () => {
-  assert.match(app, /error instanceof ApiError && error\.status === 401\) setSession\(null\)/);
-  assert.match(app, /error instanceof ApiError && error\.status === 401\) commitSession\(null\)/);
+test('expired sessions clear account state and return to sign-in', () => {
+  assert.match(app, /error instanceof ApiError && error\.status === 401\) \{\s*setSession\(null\)/);
+  assert.match(app, /error instanceof ApiError && error\.status === 401\) \{\s*setDemoExpiredNotice\(error\.code === 'demo_expired'\);\s*commitSession\(null\)/);
   assert.match(app, /await apiRequest<Session>\('\/auth\/me'\)/);
 });
 

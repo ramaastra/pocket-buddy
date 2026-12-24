@@ -1,0 +1,151 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Makassar
+    open-pull-requests-limit: 2
+    allow:
+      - dependency-type: production
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-type: development
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+    groups:
+      mantine-production:
+        applies-to: version-updates
+        patterns:
+          - "@mantine/*"
+        dependency-type: production
+        update-types:
+          - minor
+          - patch
+      npm-production:
+        applies-to: version-updates
+        dependency-type: production
+        exclude-patterns:
+          - "@mantine/*"
+        update-types:
+          - minor
+          - patch
+      npm-development:
+        applies-to: version-updates
+        dependency-type: development
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: gomod
+    directory: "/services/api"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Makassar
+    open-pull-requests-limit: 2
+    allow:
+      - dependency-type: all
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+    groups:
+      gin-family:
+        applies-to: version-updates
+        patterns:
+          - "github.com/gin-gonic/gin"
+          - "github.com/gin-contrib/cors"
+        update-types:
+          - minor
+          - patch
+      gorm-family:
+        applies-to: version-updates
+        patterns:
+          - "gorm.io/gorm"
+          - "gorm.io/driver/postgres"
+        update-types:
+          - minor
+          - patch
+      go-minor-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "github.com/gin-gonic/gin"
+          - "github.com/gin-contrib/cors"
+          - "gorm.io/gorm"
+          - "gorm.io/driver/postgres"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: docker
+    directory: "/services/api"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Makassar
+    open-pull-requests-limit: 2
+    allow:
+      - update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+    groups:
+      container-minor-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        exclude-patterns:
+          # Go toolchain minor releases need their own runtime compatibility review.
+          - golang
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: docker-compose
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Makassar
+    open-pull-requests-limit: 2
+    allow:
+      - update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+    groups:
+      compose-minor-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Makassar
+    open-pull-requests-limit: 2
+    allow:
+      - update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+    groups:
+      actions-minor-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch

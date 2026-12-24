@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -29,16 +30,38 @@ var errCategoryInvalid = errors.New("invalid category")
 var errCategoryMissing = errors.New("category not found")
 var errCategoryConflict = errors.New("category conflict")
 
-func lockCategoryChanges(db *gorm.DB, user string) error {
+func lockCategoryChanges(db *gorm.DB, user string, sessionIDs ...string) error {
 	if err := db.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 518))", user).Error; err != nil {
 		return err
 	}
-	var count int64
-	if err := db.Table("users").Where("id = ? AND deleted_at IS NULL", user).Count(&count).Error; err != nil {
+	var locked struct {
+		ID          string     `gorm:"column:id"`
+		AccountType string     `gorm:"column:account_type"`
+		ExpiresAt   *time.Time `gorm:"column:demo_expires_at"`
+		IdleUntil   *time.Time `gorm:"column:demo_idle_expires_at"`
+		RevokedAt   *time.Time `gorm:"column:demo_revoked_at"`
+	}
+	if err := db.Raw("SELECT id,account_type,demo_expires_at,demo_idle_expires_at,demo_revoked_at FROM users WHERE id=? AND deleted_at IS NULL FOR UPDATE", user).Scan(&locked).Error; err != nil {
 		return err
 	}
-	if count == 0 {
+	if locked.ID == "" {
 		return errCategoryMissing
+	}
+	if locked.AccountType == "demo" {
+		now := time.Now().UTC()
+		if !demoEnabled() || locked.RevokedAt != nil || locked.ExpiresAt == nil || !locked.ExpiresAt.After(now) || locked.IdleUntil == nil || !locked.IdleUntil.After(now) {
+			return errDemoExpired
+		}
+		if len(sessionIDs) == 0 || sessionIDs[0] == "" {
+			return errDemoExpired
+		}
+		var valid bool
+		if err := db.Raw("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND user_id=? AND expires_at>?)", sessionIDs[0], user, now).Scan(&valid).Error; err != nil {
+			return err
+		}
+		if !valid {
+			return errDemoExpired
+		}
 	}
 	return nil
 }
@@ -84,7 +107,7 @@ func saveCategory(db *gorm.DB, update bool) gin.HandlerFunc {
 			}
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := lockCategoryChanges(tx, user); err != nil {
+			if err := lockCategoryChanges(tx, user, c.MustGet("auth").(authContext).SessionID); err != nil {
 				return err
 			}
 			var count int64
@@ -139,6 +162,9 @@ func saveCategory(db *gorm.DB, update bool) gin.HandlerFunc {
 		case errors.Is(err, errCategoryInvalid):
 			c.JSON(400, gin.H{"error": "Invalid category or parent"})
 		case err != nil:
+			if writeDemoWriteError(c, err) {
+				return
+			}
 			c.JSON(500, gin.H{"error": "Could not save category"})
 		default:
 			status := 201
@@ -157,7 +183,7 @@ func deleteCategory(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := lockCategoryChanges(tx, user); err != nil {
+			if err := lockCategoryChanges(tx, user, c.MustGet("auth").(authContext).SessionID); err != nil {
 				return err
 			}
 			var count int64

@@ -1,4 +1,4 @@
-export type Session = { user: { id: string; email: string; name?: string }; csrfToken: string };
+export type Session = { user: { id: string; email: string; name?: string; accountType?: 'registered' | 'demo'; expiresAt?: string }; csrfToken: string };
 
 export function avatarInitial(session: Session | null) {
   if (!session) return 'D';

@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:17-alpine
+    image: postgres:17.12-alpine3.25
     environment:
       POSTGRES_DB: pocket_buddy
       POSTGRES_USER: pocket_buddy
@@ -15,7 +15,7 @@ services:
       timeout: 3s
       retries: 10
   mailpit:
-    image: axllent/mailpit:latest
+    image: axllent/mailpit:v1.35.1
     ports:
       - "8025:8025"
       - "1025:1025"
@@ -26,8 +26,7 @@ services:
       DATABASE_URL: postgres://pocket_buddy:local_dev_only@db:5432/pocket_buddy?sslmode=disable
       WEB_ORIGIN: http://localhost:3000
       MAILPIT_HOST: mailpit
-      DEMO_ACCOUNT_EMAIL: ${DEMO_ACCOUNT_EMAIL:-demo@pocketbuddy.local}
-      DEMO_ACCOUNT_PASSWORD: ${DEMO_ACCOUNT_PASSWORD:-PocketBuddyDemo2026!}
+      DEMO_ENABLED: ${DEMO_ENABLED:-false}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
     ports:
@@ -47,8 +46,6 @@ services:
       - "3000:3000"
     environment:
       NEXT_PUBLIC_API_URL: http://localhost:8080
-      NEXT_PUBLIC_DEMO_ACCOUNT_EMAIL: ${DEMO_ACCOUNT_EMAIL:-demo@pocketbuddy.local}
-      NEXT_PUBLIC_DEMO_ACCOUNT_PASSWORD: ${DEMO_ACCOUNT_PASSWORD:-PocketBuddyDemo2026!}
     depends_on:
       - api
 volumes:

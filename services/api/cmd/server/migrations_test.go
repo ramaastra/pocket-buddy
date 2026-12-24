@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"testing"
 
 	"gorm.io/driver/postgres"
@@ -11,10 +10,7 @@ import (
 // TEST_DATABASE_URL must point at a disposable, empty database. Migrations
 // create tables in it; this test never drops or resets existing data.
 func TestMigrationsLeaveApplicationPoolOpen(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set TEST_DATABASE_URL to an isolated empty PostgreSQL database")
-	}
+	dsn := testDatabaseURL(t)
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
