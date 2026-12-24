@@ -25,7 +25,7 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
-    "@eslint/eslintrc": "3.3.1",
+    "@eslint/eslintrc": "3.3.7",
     "@opennextjs/cloudflare": "1.21.2",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
