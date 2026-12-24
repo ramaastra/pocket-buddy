@@ -36,7 +36,7 @@ services:
       db:
         condition: service_healthy
   web:
-    image: node:22-alpine
+    image: node:26-alpine
     working_dir: /workspace/apps/web
     command: sh -c "npm install && npm run dev"
     volumes:
