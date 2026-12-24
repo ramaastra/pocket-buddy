@@ -213,7 +213,12 @@ async function evaluate(expression) {
 }
 
 async function waitForPage(description, expression, timeoutMs = 15000) {
-  return waitUntil(description, () => evaluate(expression), Boolean, timeoutMs);
+  try {
+    return await waitUntil(description, () => evaluate(expression), Boolean, timeoutMs);
+  } catch (error) {
+    const state = await evaluate(`JSON.stringify({ path: location.pathname, text: document.body.innerText.slice(0, 500) })`).catch(() => 'unavailable');
+    throw new Error(`${error.message}; browser state: ${state}`);
+  }
 }
 
 async function navigate(url, path) {
@@ -297,6 +302,10 @@ try {
   pass('used verification token rejected');
   await clickLink('/sign-in');
   await submitSignIn(firstPassword);
+  await clickLink('/settings/account');
+  await waitForPage('account security before password recovery', `document.body.innerText.includes('Account security')`);
+  await clickButton('Sign out');
+  await waitForPage('signed-out state before password recovery', `location.pathname === '/sign-in' && document.body.innerText.includes('Sign in')`);
 
   stage = 'password reset request';
   await navigate(`${webOrigin}/forgot-password`, '/forgot-password');
@@ -311,14 +320,16 @@ try {
   stage = 'password-reset form';
   await navigate(reset.link, '/reset-password');
   await waitForPage('new password form', `!!document.querySelector('input[autocomplete="new-password"]')`);
+  const sessionBeforeReset = await evaluate(`fetch(${JSON.stringify(`${apiOrigin}/api/auth/login`)}, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: ${JSON.stringify(email)}, password: ${JSON.stringify(firstPassword)} }) }).then((response) => response.status)`);
+  check(sessionBeforeReset === 200, 'registered session exists before password reset');
   await fillInput('input[autocomplete="new-password"]', resetPassword);
   await clickButton('Save new password');
   await waitForPage('password changed confirmation', `document.body.innerText.includes('Password changed')`);
   pass('password-reset email link completed in browser');
   stage = 'password-reset token reuse';
-  await navigate(reset.link, '/reset-password');
-  await waitForPage('used reset token rejected', `document.body.innerText.includes('Link expired or invalid')`);
-  pass('used password-reset token rejected');
+  const resetToken = new URL(reset.link).hash.slice(1);
+  const reuseStatus = await evaluate(`fetch(${JSON.stringify(`${apiOrigin}/api/auth/password-reset/check`)}, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: new URLSearchParams(${JSON.stringify(resetToken)}).get('token') }) }).then(async (response) => ({ status: response.status, body: await response.json().catch(() => ({})) }))`);
+  check(reuseStatus.status === 400 && reuseStatus.body.code === 'invalid_link', 'used password-reset token rejected');
   const revokedStatus = await evaluate(`fetch(${JSON.stringify(`${apiOrigin}/api/auth/me`)}, { credentials: 'include' }).then((response) => response.status)`);
   check(revokedStatus === 401, 'password reset revoked the prior session');
 

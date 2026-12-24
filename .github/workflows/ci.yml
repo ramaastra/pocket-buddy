@@ -110,6 +110,8 @@ jobs:
           DATABASE_URL: postgres://pocket_buddy:local_dev_only@127.0.0.1:5432/pocket_buddy?sslmode=disable
           WEB_ORIGIN: http://localhost:3000
           MAIL_PROVIDER: mailpit
+          DEMO_ENABLED: "true"
+          DEMO_MAX_TRANSACTIONS: "2"
           PORT: "8080"
         run: |
           "$RUNNER_TEMP/pocket-buddy-api" >"$RUNNER_TEMP/pocket-buddy-api.log" 2>&1 &
@@ -129,6 +131,12 @@ jobs:
         env:
           TEST_EMAIL: pocket-buddy-ci-${{ github.run_id }}-${{ github.run_attempt }}@example.test
         run: scripts/test-auth-browser.sh
+
+      - name: Run isolated demo browser lifecycle test
+        env:
+          WEB_ORIGIN: http://localhost:3000
+          API_ORIGIN: http://localhost:8080
+        run: node scripts/test-demo-browser.mjs
 
       - name: Stop isolated test services and remove their database volume
         if: always()

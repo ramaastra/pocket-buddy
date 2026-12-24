@@ -430,18 +430,19 @@ export default function PocketBuddyApp() {
   const [accountError, setAccountError] = useState('');
   const [sessionError, setSessionError] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
+  const [demoExpiredNotice, setDemoExpiredNotice] = useState(false);
   useEffect(() => {
-    const expired = () => { setSession(null); setData(emptyAccount); setDataMode(null); replaceRoute('/sign-in?demoExpired=1'); };
+    const expired = () => { setDemoExpiredNotice(true); setSession(null); setData(emptyAccount); setDataMode(null); replaceRoute('/sign-in?demoExpired=1'); };
     window.addEventListener('pocket-buddy-demo-expired', expired);
     return () => window.removeEventListener('pocket-buddy-demo-expired', expired);
   }, [replaceRoute]);
   const restoreSession = useCallback(async () => {
     setSessionError('');
-    try { setSession(await apiRequest<Session>('/auth/me')); }
+    try { setSession(await apiRequest<Session>('/auth/me')); setDemoExpiredNotice(false); }
     catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         setSession(null);
-        if (error.code === 'demo_expired') replaceRoute('/sign-in?demoExpired=1');
+        if (error.code === 'demo_expired') { setDemoExpiredNotice(true); replaceRoute('/sign-in?demoExpired=1'); }
       }
       else { setSessionError('Could not check your sign-in status. Check your connection and retry.'); return; }
     }
@@ -474,14 +475,21 @@ export default function PocketBuddyApp() {
     let cancelled = false;
     if (!session) {
       setData(emptyAccount); setDataMode(null); setAccountError(''); setAccountLoading(false);
-      if (!['/sign-in', '/sign-up', '/verify-email', '/forgot-password', '/reset-password'].includes(pathname)) replaceRoute('/sign-in');
+      if (!['/sign-in', '/sign-up', '/verify-email', '/forgot-password', '/reset-password'].includes(pathname)) replaceRoute(demoExpiredNotice ? '/sign-in?demoExpired=1' : '/sign-in');
       return;
     }
     setDataMode(null); setData(emptyAccount); setAccountLoading(true); setAccountError('');
-    loadAccount(session).then((account) => { if (!cancelled) { setData(account); setDataMode('account'); } }).catch((error) => { if (!cancelled && error instanceof ApiError && error.code === 'demo_expired') { setSession(null); replaceRoute('/sign-in?demoExpired=1'); } else if (!cancelled) setAccountError(error instanceof Error && error.message.includes('currency') ? error.message : 'Could not load your account data. Reload to try again.'); }).finally(() => { if (!cancelled) setAccountLoading(false); });
+    loadAccount(session).then((account) => { if (!cancelled) { setData(account); setDataMode('account'); } }).catch((error) => {
+      if (cancelled) return;
+      if (error instanceof ApiError && error.status === 401) {
+        setSession(null);
+        if (error.code === 'demo_expired') { setDemoExpiredNotice(true); replaceRoute('/sign-in?demoExpired=1'); }
+        else replaceRoute('/sign-in');
+      } else setAccountError(error instanceof Error && error.message.includes('currency') ? error.message : 'Could not load your account data. Reload to try again.');
+    }).finally(() => { if (!cancelled) setAccountLoading(false); });
     return () => { cancelled = true; };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- Reload account data only when readiness or session identity changes; profile-name updates do not need another load.
-  }, [sessionReady, session?.user.id, pathname, replaceRoute]);
+  }, [sessionReady, session?.user.id, pathname, replaceRoute, demoExpiredNotice]);
   const { params: listParams, update: updateList } = useListQuery();
   const search = listParams.get('q') || '';
   const setSearch = (value: string) => updateList({ q: value }, true);
@@ -537,7 +545,7 @@ export default function PocketBuddyApp() {
   const cash = data.openingBalance + throughMonthTransactions.reduce((sum, t) => sum + (t.kind === 'income' ? t.amount : -t.amount), 0);
   const parts = pathname.split('/').filter(Boolean);
   const authPage = ['/sign-in', '/sign-up', '/verify-email', '/forgot-password', '/reset-password'].includes(pathname);
-  useEffect(() => { if (sessionReady && session && authPage) replaceRoute('/'); }, [sessionReady, session?.user.id, authPage, replaceRoute]);
+  useEffect(() => { if (sessionReady && session && authPage) replaceRoute('/'); }, [sessionReady, session, authPage, replaceRoute]);
   const skipOccurrence = (id: string) => { if (session) { void apiRequest(`/recurring/occurrences/${id}/skip`, {}, session.csrfToken).then(() => refreshAccount(session)).then(() => setNotice('Occurrence skipped')).catch(() => setNotice('Could not skip occurrence')); return; } setData((old) => ({ ...old, schedules: old.schedules.map((s) => s.id === id ? { ...s, pending: false } : s) })); setNotice('Occurrence skipped'); };
   const confirmOccurrence = async (item: Schedule) => {
     if (session) { const categoryId = data.categories.find((c) => c.kind === item.kind && c.name === item.category)?.id || null; await apiRequest(`/recurring/occurrences/${item.id}/confirm`, { description: item.name, categoryId, kind: item.kind, amount: item.amount, date: item.nextDate, merchant: item.merchant || '', note: item.note || '' }, session.csrfToken); try { await refreshAccount(session); } catch { setAccountError('Your transaction was saved, but your account could not be refreshed. Reload to continue.'); return; } setNotice('Occurrence added to transactions'); return; }
@@ -662,7 +670,7 @@ export default function PocketBuddyApp() {
     if (!session) { replaceRoute('/sign-in'); return; }
     try {
       await apiRequest('/auth/logout', {}, session.csrfToken);
-      setSession(null);
+      setDemoExpiredNotice(false); setSession(null);
       setNotice('Signed out');
       replaceRoute('/sign-in');
     } catch { setNotice('Could not sign out. Try again.'); }
@@ -677,9 +685,9 @@ export default function PocketBuddyApp() {
     finally { setResetBusy(false); }
   }
 
-  if (authPage) return <div className="auth-screen"><RouteProgress active={routePending}/><Link className="wordmark" href="/"><BrandMark/>pocket buddy</Link><AuthContent key={pathname} path={pathname} demoExpired={searchParams.get('demoExpired') === '1'} go={navigate} goBack={goBack} notify={setNotice} setSession={setSession}/>{notice && <div className="toast">{notice}</div>}{discardDialog}</div>;
-
   if (sessionError) return <div className="auth-screen"><Card><p role="alert">{sessionError}</p><Button onClick={() => void restoreSession()}>Retry</Button></Card></div>;
+  if (authPage) return <div className="auth-screen"><RouteProgress active={routePending}/><Link className="wordmark" href="/"><BrandMark/>pocket buddy</Link><AuthContent key={pathname} path={pathname} demoExpired={demoExpiredNotice || searchParams.get('demoExpired') === '1'} go={navigate} goBack={goBack} notify={setNotice} setSession={setSession} onAuthenticated={() => setDemoExpiredNotice(false)}/>{notice && <div className="toast">{notice}</div>}{discardDialog}</div>;
+
   if (!sessionReady || (session && (accountLoading || (!accountError && dataMode !== 'account'))) || !session) return <AccountLoading/>;
   if (session && accountError) return <div className="auth-screen"><Card><p role="alert">{accountError}</p><Button onClick={signOut}>Sign out</Button>{notice && <p role="alert">{notice}</p>}</Card></div>;
   const navItem = nav.find((item) => item.href === pathname || (item.href !== '/' && pathname.startsWith(item.href)));
@@ -827,6 +835,7 @@ function TransactionsPage({ items, all, currency, search, setSearch, kindFilter,
   </>;
 }
 
+/* eslint-disable @next/next/no-img-element -- These are local object URLs for user-selected images; the image optimizer cannot fetch them. */
 function TransactionEntryPage({ defaultMode, allowScan = true, categories, currency, onSave, onCommit, fileName, setFileName, drafts, setDrafts, onDone, extractImage }: { defaultMode: 'scan' | 'manual'; allowScan?: boolean; categories: Category[]; currency: string; onSave: (tx: Omit<Transaction, 'id'>, id?: string) => void | Promise<void>; onCommit: (items: Omit<Transaction, 'id'>[]) => Promise<void> | void; fileName: string; setFileName: (name: string) => void; drafts: Transaction[]; setDrafts: (drafts: Transaction[]) => void; onDone: () => void; extractImage?: (file: File) => Promise<Transaction[]> }) {
   const [mode, setMode] = useState<'scan' | 'manual'>(allowScan ? defaultMode : 'manual');
   if (mode === 'manual') return <TransactionForm categories={categories} currency={currency} onSave={onSave} onBackToScan={allowScan ? () => requestDiscard(() => setMode('scan')) : undefined}/>;
@@ -1047,6 +1056,7 @@ function ScanPage({ fileName, setFileName, drafts, setDrafts, categories, curren
     </Modal.Content></Modal.Root>
   </div>;
 }
+/* eslint-enable @next/next/no-img-element */
 
 function ScanInstructions() {
   return <div className="scan-steps"><span className="section-kicker">HOW IT WORKS</span><div><b>1</b><p><strong>Add one image</strong><small>Receipt, order confirmation, or screenshot.</small></p></div><div><b>2</b><p><strong>Check the details</strong><small>Edit, confirm, or skip each draft.</small></p></div><div><b>3</b><p><strong>Only confirmed items stay</strong><small>The source image is discarded after extraction.</small></p></div><div className="scan-privacy-step"><b aria-hidden="true"><ShieldCheck size={15}/></b><p><strong>Your image is temporary</strong><small>Only drafts you confirm become transactions. Scanning sends your image to an external service. Pocket Buddy doesn’t save the image.</small></p></div></div>;
@@ -1272,7 +1282,7 @@ function AccountSettings({ session, onSaveName, onSignOut, onDelete }: { session
   </div>;
 }
 
-function AuthContent({ path, demoExpired, go, goBack, notify, setSession }: { path: string; demoExpired: boolean; go: (path: string) => void; goBack: (fallback: string) => void; notify: (s: string) => void; setSession: (session: Session | null) => void }) {
+function AuthContent({ path, demoExpired, go, goBack, notify, setSession, onAuthenticated }: { path: string; demoExpired: boolean; go: (path: string) => void; goBack: (fallback: string) => void; notify: (s: string) => void; setSession: (session: Session | null) => void; onAuthenticated: () => void }) {
   const [email, setEmail] = useState(''); const [name, setName] = useState(''); const [password, setPassword] = useState(''); const [error, setError] = useState(''); const [submitted, setSubmitted] = useState(false); const [busy, setBusy] = useState(false); const [token, setToken] = useState('');
   const isSignIn = path === '/sign-in'; const isSignUp = path === '/sign-up'; const isVerify = path === '/verify-email'; const isForgot = path === '/forgot-password'; const isReset = path === '/reset-password';
   const [registrationAvailability, setRegistrationAvailability] = useState<'loading' | 'enabled' | 'disabled' | 'unavailable'>('loading');
@@ -1288,7 +1298,7 @@ function AuthContent({ path, demoExpired, go, goBack, notify, setSession }: { pa
   }, [isSignIn, isSignUp, configAttempt]);
   async function startDemo() {
     setError(''); setBusy(true);
-    try { const result = await apiRequest<Session>('/auth/demo', {}); setSession(result); notify('Demo started'); go('/'); }
+    try { const result = await apiRequest<Session>('/auth/demo', {}); onAuthenticated(); setSession(result); notify('Demo started'); go('/'); }
     catch (err) { setError(err instanceof Error ? err.message : 'Could not start demo. Please try again.'); }
     finally { setBusy(false); }
   }
@@ -1301,7 +1311,7 @@ function AuthContent({ path, demoExpired, go, goBack, notify, setSession }: { pa
     e.preventDefault(); setError(''); setBusy(true);
     const submittedToken = token;
     try {
-      if (isSignIn) { const result = await apiRequest<Session>('/auth/login', { email, password }); setSession(result); setPassword(''); notify('Signed in'); go('/'); }
+      if (isSignIn) { const result = await apiRequest<Session>('/auth/login', { email, password }); onAuthenticated(); setSession(result); setPassword(''); notify('Signed in'); go('/'); }
       else if (isSignUp) { if (registrationAvailability !== 'enabled') return; await apiRequest('/auth/register', { email, name: name.trim() }); setSubmitted(true); }
       else if (isForgot) { await apiRequest('/auth/password-reset/request', { email }); setSubmitted(true); }
       else if (isReset) { await apiRequest('/auth/password-reset/confirm', { token, password }); if (tokenRef.current !== submittedToken) return; setPassword(''); setSubmitted(true); }
