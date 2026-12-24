@@ -1,0 +1,279 @@
+name: Deploy production frontend
+
+on:
+  push:
+    branches:
+      - master
+      - feat/production-deployment-readiness
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  checks: read
+
+concurrency:
+  group: pocket-buddy-production-release
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Verify backend and deploy exact frontend release
+    if: >-
+      vars.ENABLE_PRODUCTION_DEPLOYMENT == 'true' &&
+      vars.ENABLE_RENDER_DEPLOY_HOOK == 'true' &&
+      github.ref == format('refs/heads/{0}', vars.PRODUCTION_RELEASE_BRANCH || 'feat/production-deployment-readiness')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RELEASE_BRANCH: ${{ vars.PRODUCTION_RELEASE_BRANCH || 'feat/production-deployment-readiness' }}
+    steps:
+      - name: Check out the exact protected release
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve frontend and expected API revisions
+        id: release
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_SHA: ${{ github.sha }}
+          EVENT_PATH: ${{ github.event_path }}
+          RELEASE_BRANCH: ${{ env.RELEASE_BRANCH }}
+        run: |
+          set -euo pipefail
+          branch="$RELEASE_BRANCH"
+          resolved_sha="$(python3 scripts/release_orchestration.py event \
+            --event-path "$EVENT_PATH" --event-name "$EVENT_NAME" \
+            --repository "$RELEASE_REPOSITORY" --branch "$branch" \
+            --release-sha "$RELEASE_SHA" | sed -n 's/^release_sha=//p')"
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ || "$RELEASE_SHA" != "$resolved_sha" ]]; then
+            echo 'release SHA must match the protected-branch push event' >&2
+            exit 1
+          fi
+          git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
+            "+refs/heads/$branch:refs/remotes/origin/$branch"
+          branch_tip="$(git rev-parse "refs/remotes/origin/$branch")"
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" "$branch_tip"; then
+            echo 'release SHA is not reachable from the protected production branch' >&2
+            exit 1
+          fi
+          python3 scripts/release_orchestration.py plan \
+            --release-sha "$RELEASE_SHA" --branch-tip "$branch_tip" \
+            --repository . >> "$GITHUB_OUTPUT"
+
+      - name: Verify Quality gates and Secret scan for the release commit
+        id: gates
+        if: steps.release.outputs.deploy == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          checks_file="$RUNNER_TEMP/release-check-runs.json"
+          attempt=1
+          while (( attempt <= 120 )); do
+            gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_SHA/check-runs?per_page=100" > "$checks_file"
+            set +e
+            python3 scripts/release_orchestration.py checks --file "$checks_file"
+            result=$?
+            set -e
+            if [[ "$result" == 0 ]]; then
+              echo 'passed=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ "$result" != 2 ]]; then
+              exit "$result"
+            fi
+            sleep 5
+            ((attempt += 1))
+          done
+          echo 'Quality gates and Secret scan did not both pass within 10 minutes.' >&2
+          exit 1
+
+      - name: Recheck that this release is still the production branch tip
+        id: current
+        if: steps.release.outputs.deploy == 'true'
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="$RELEASE_BRANCH"
+          git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
+            "+refs/heads/$branch:refs/remotes/origin/$branch"
+          if [[ "$RELEASE_SHA" != "$(git rev-parse "refs/remotes/origin/$branch")" ]]; then
+            echo 'current=false' >> "$GITHUB_OUTPUT"
+            echo 'A newer production revision superseded this release.'
+            exit 0
+          fi
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+
+      - name: Install locked frontend dependencies
+        if: steps.current.outputs.current == 'true'
+        run: npm ci
+
+      - name: Check whether the expected API revision needs deployment
+        id: api-deploy
+        if: steps.current.outputs.current == 'true'
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+          API_REVISION: ${{ steps.release.outputs.api_revision }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          python3 scripts/production-smoke.py \
+            --stage revision \
+            --web-origin https://pocketbuddy.ramaastra.workers.dev \
+            --api-origin https://pocket-buddy-api.onrender.com \
+            --expected-revision "$RELEASE_SHA" \
+            --expected-api-revision "$API_REVISION" \
+            --attempts 6 --interval-seconds 10 --request-timeout-seconds 8
+          result=$?
+          set -e
+          if [[ "$result" == 0 ]]; then
+            echo 'required=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$result" == 2 ]]; then
+            echo 'required=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit "$result"
+
+      - name: Recheck branch tip before any Render trigger
+        id: api-current
+        if: steps.current.outputs.current == 'true'
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="$RELEASE_BRANCH"
+          git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
+            "+refs/heads/$branch:refs/remotes/origin/$branch"
+          if [[ "$RELEASE_SHA" != "$(git rev-parse "refs/remotes/origin/$branch")" ]]; then
+            echo 'current=false' >> "$GITHUB_OUTPUT"
+            echo 'A newer production revision superseded this release before API deployment.'
+            exit 0
+          fi
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+
+      - name: Trigger one exact-commit Render API deploy
+        if: steps.api-deploy.outputs.required == 'true' && steps.api-current.outputs.current == 'true'
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          API_REVISION: ${{ steps.release.outputs.api_revision }}
+        run: python3 scripts/trigger_render_deploy.py "$API_REVISION"
+
+      - name: Wait for exact API revision and database readiness
+        if: steps.api-current.outputs.current == 'true'
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+          API_REVISION: ${{ steps.release.outputs.api_revision }}
+        run: >-
+          python3 scripts/production-smoke.py
+          --stage backend
+          --web-origin https://pocketbuddy.ramaastra.workers.dev
+          --api-origin https://pocket-buddy-api.onrender.com
+          --expected-revision "$RELEASE_SHA"
+          --expected-api-revision "$API_REVISION"
+          --attempts 60 --timeout-seconds 900
+          --interval-seconds 15 --request-timeout-seconds 5
+
+      - name: Build OpenNext Worker for the exact frontend release
+        if: steps.api-current.outputs.current == 'true'
+        env:
+          API_ORIGIN: https://pocket-buddy-api.onrender.com
+          NEXT_PUBLIC_RELEASE_REVISION: ${{ steps.release.outputs.release_sha }}
+        run: npm run cf:build --workspace @pocket-buddy/web
+
+      - name: Recheck branch tip and exact API revision immediately before deployment
+        id: predeploy
+        if: steps.api-current.outputs.current == 'true'
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+          API_REVISION: ${{ steps.release.outputs.api_revision }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="$RELEASE_BRANCH"
+          check_branch_tip() {
+            git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
+              "+refs/heads/$branch:refs/remotes/origin/$branch"
+            [[ "$RELEASE_SHA" == "$(git rev-parse "refs/remotes/origin/$branch")" ]]
+          }
+          if ! check_branch_tip; then
+            echo 'deploy_frontend=false' >> "$GITHUB_OUTPUT"
+            echo 'A newer protected production revision superseded this release.'
+            exit 0
+          fi
+          python3 scripts/production-smoke.py \
+            --stage backend \
+            --web-origin https://pocketbuddy.ramaastra.workers.dev \
+            --api-origin https://pocket-buddy-api.onrender.com \
+            --expected-revision "$RELEASE_SHA" \
+            --expected-api-revision "$API_REVISION" \
+            --timeout-seconds 120 --interval-seconds 5 --request-timeout-seconds 5
+          if ! check_branch_tip; then
+            echo 'deploy_frontend=false' >> "$GITHUB_OUTPUT"
+            echo 'A newer production revision arrived during API revalidation.'
+            exit 0
+          fi
+          echo 'deploy_frontend=true' >> "$GITHUB_OUTPUT"
+
+      - name: Deploy Worker
+        if: steps.predeploy.outputs.deploy_frontend == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npm run cf:deploy --workspace @pocket-buddy/web
+
+      - name: Verify deployed frontend, proxy, and separate API revision
+        if: steps.predeploy.outputs.deploy_frontend == 'true'
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+          API_REVISION: ${{ steps.release.outputs.api_revision }}
+        run: >-
+          python3 scripts/production-smoke.py
+          --stage full
+          --web-origin https://pocketbuddy.ramaastra.workers.dev
+          --api-origin https://pocket-buddy-api.onrender.com
+          --expected-revision "$RELEASE_SHA"
+          --expected-api-revision "$API_REVISION"
+          --timeout-seconds 180 --interval-seconds 5 --request-timeout-seconds 5
+
+      - name: Publish deployment result
+        if: always()
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+          API_REVISION: ${{ steps.release.outputs.api_revision }}
+          SHOULD_DEPLOY: ${{ steps.release.outputs.deploy }}
+          RELEASE_CURRENT: ${{ steps.api-current.outputs.current }}
+          API_DEPLOYED: ${{ steps.api-deploy.outputs.required }}
+          DEPLOY_FRONTEND: ${{ steps.predeploy.outputs.deploy_frontend }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo '## Pocket Buddy production release'
+            echo
+            if [[ "$SHOULD_DEPLOY" == false || "$RELEASE_CURRENT" == false ]]; then
+              echo 'Skipped: a newer production-branch revision superseded this release.'
+            elif [[ "$JOB_STATUS" == success ]]; then
+              echo "Verified frontend release $RELEASE_SHA with API revision $API_REVISION."
+              if [[ "$API_DEPLOYED" == true ]]; then echo 'Render API deployment was explicitly triggered for the exact API revision.'; fi
+              if [[ "$DEPLOY_FRONTEND" == false ]]; then echo 'Cloudflare deployment skipped because the release became stale.'; fi
+            else
+              echo "Release failed for frontend revision $RELEASE_SHA and API revision $API_REVISION. Review Render Events before retrying; deploy-hook requests are not automatically repeated."
+            fi
+            echo
+            echo 'No financial mutations or account lifecycle requests are part of this smoke check.'
+          } >> "$GITHUB_STEP_SUMMARY"

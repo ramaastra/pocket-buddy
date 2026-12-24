@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -15,10 +14,7 @@ import (
 )
 
 func TestRegistrationAndAccountDeletionIntegration(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set TEST_DATABASE_URL to a disposable PostgreSQL database")
-	}
+	dsn := testDatabaseURL(t)
 	if err := runMigrations(dsn); err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +87,7 @@ func TestRegistrationAndAccountDeletionIntegration(t *testing.T) {
 	if err := tx.Raw("SELECT purge_at FROM transactions WHERE id = ?", earlier).Scan(&previous).Error; err != nil {
 		t.Fatal(err)
 	}
-	r.POST("/delete", func(c *gin.Context) { c.Set("auth", authContext{UserID: user.ID}); c.Next() }, deleteAccount(tx, false))
+	r.POST("/delete", func(c *gin.Context) { c.Set("auth", authContext{UserID: user.ID, Email: email}); c.Next() }, deleteAccount(tx, false))
 	if w := request("POST", "/delete", `{"password":"synthetic-password"}`); w.Code != 204 {
 		t.Fatalf("delete status %d", w.Code)
 	}

@@ -9,7 +9,9 @@ export class ApiError extends Error {
   }
 }
 
-const apiURL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080';
+// Production requests stay on the public web origin. Next's edge rewrite sends
+// /api/* to the Go service, so auth cookies remain host-only and same-site.
+const apiURL = process.env.NEXT_PUBLIC_API_URL ?? (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:8080');
 export async function apiRequest<T>(path: string, body?: unknown, csrfToken?: string, method = 'POST'): Promise<T> {
   const response = await fetch(`${apiURL}/api${path}`, {
     method: body === undefined ? 'GET' : method, credentials: 'include',

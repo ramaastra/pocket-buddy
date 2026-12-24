@@ -367,6 +367,11 @@ func restoreTransaction(db *gorm.DB) gin.HandlerFunc {
 }
 
 // purgeExpiredTransactions permanently removes records past their recovery window.
+const transactionPurgeBatchSize = 500
+
 func purgeExpiredTransactions(db *gorm.DB, now time.Time) error {
-	return db.Exec("DELETE FROM transactions WHERE deleted_at IS NOT NULL AND purge_at <= ?", now).Error
+	return db.Exec(`DELETE FROM transactions WHERE id IN (
+		SELECT id FROM transactions WHERE deleted_at IS NOT NULL AND purge_at <= ?
+		ORDER BY purge_at, id FOR UPDATE SKIP LOCKED LIMIT ?
+	)`, now, transactionPurgeBatchSize).Error
 }

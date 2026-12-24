@@ -9,16 +9,12 @@ import (
 	"gorm.io/gorm"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 )
 
 func TestCategoriesIntegration(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set TEST_DATABASE_URL")
-	}
+	dsn := testDatabaseURL(t)
 	if err := runMigrations(dsn); err != nil {
 		t.Fatal(err)
 	}

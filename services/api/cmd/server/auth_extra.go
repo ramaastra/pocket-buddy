@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/mail"
 	"net/smtp"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -15,8 +21,20 @@ import (
 	"gorm.io/gorm"
 )
 
-// Local mail is deliberately restricted to Mailpit or loopback; no production
-// mail provider is configured and credentials must never be sent here.
+func sendAuthMail(email, purpose, token, origin string) error {
+	switch env("MAIL_PROVIDER", "mailpit") {
+	case "mailpit":
+		return sendLocalAuthMail(email, purpose, token, origin)
+	case "gmail_api":
+		return sendGmailAuthMail(email, purpose, token, origin)
+	case "brevo":
+		return sendBrevoAuthMail(email, purpose, token, origin)
+	default:
+		return errors.New("unsupported mail provider")
+	}
+}
+
+// Local mail is deliberately restricted to Mailpit or loopback.
 func sendLocalAuthMail(email, purpose, token, origin string) error {
 	host := env("MAILPIT_HOST", "mailpit")
 	if host != "mailpit" && host != "localhost" && host != "127.0.0.1" && host != "::1" {
@@ -76,9 +94,85 @@ func sendLocalAuthMail(email, purpose, token, origin string) error {
 	return client.Quit()
 }
 
-const verificationEmailCooldown = time.Minute
+// Gmail's HTTPS API works on Render Free, where SMTP ports are blocked.
+func sendGmailAuthMail(email, purpose, token, origin string) error {
+	if err := validateAuthMail(email, purpose, token, origin); err != nil {
+		return err
+	}
+	clientID, clientSecret := strings.TrimSpace(env("GMAIL_CLIENT_ID", "")), strings.TrimSpace(env("GMAIL_CLIENT_SECRET", ""))
+	refreshToken, sender := strings.TrimSpace(env("GMAIL_REFRESH_TOKEN", "")), strings.TrimSpace(env("GMAIL_SENDER_EMAIL", ""))
+	if clientID == "" || clientSecret == "" || refreshToken == "" || sender == "" {
+		return errors.New("Gmail API mail is not configured")
+	}
+	address, err := mail.ParseAddress(sender)
+	if err != nil || address.Address != sender || strings.ContainsAny(sender, "\r\n") {
+		return errors.New("invalid sender")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	httpClient := &http.Client{Timeout: 12 * time.Second}
+	form := url.Values{"client_id": {clientID}, "client_secret": {clientSecret}, "refresh_token": {refreshToken}, "grant_type": {"refresh_token"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return errors.New("Gmail token request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errors.New("Gmail token request rejected")
+	}
+	var credentials struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&credentials); err != nil || credentials.AccessToken == "" {
+		return errors.New("Gmail token response invalid")
+	}
+	path, subject := "/verify-email", "Verify your Pocket Buddy email"
+	if purpose == "reset" {
+		path, subject = "/reset-password", "Reset your Pocket Buddy password"
+	}
+	link := origin + path + "#token=" + url.QueryEscape(token)
+	message := "From: Pocket Buddy <" + sender + ">\r\nTo: " + email + "\r\nSubject: " + subject + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nOpen this link: " + link + "\r\nThis link expires in one hour.\r\n"
+	body, _ := json.Marshal(map[string]string{"raw": base64.RawURLEncoding.EncodeToString([]byte(message))})
+	req, err = http.NewRequestWithContext(ctx, http.MethodPost, "https://gmail.googleapis.com/gmail/v1/users/me/messages/send", strings.NewReader(string(body)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+credentials.AccessToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = httpClient.Do(req)
+	if err != nil {
+		return errors.New("Gmail send request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return errors.New("Gmail rejected message")
+	}
+	return nil
+}
 
-var authMailSender = sendLocalAuthMail
+func validateAuthMail(email, purpose, token, origin string) error {
+	address, err := mail.ParseAddress(email)
+	if err != nil || address.Address != email || strings.ContainsAny(email, "\r\n") || strings.ContainsAny(token, "\r\n") {
+		return errors.New("invalid email message")
+	}
+	if purpose != "verify" && purpose != "reset" {
+		return errors.New("invalid email purpose")
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1") {
+		return errors.New("invalid web origin")
+	}
+	return nil
+}
+
+const authEmailCooldown = time.Minute
+
+var authMailSender = sendAuthMail
 
 // Serialize token issuance and consumption per user across API instances.
 func lockAuthTokens(tx *gorm.DB, userID string) error {
@@ -104,14 +198,12 @@ func issueAuthToken(db *gorm.DB, userID, email, purpose, origin string) error {
 		if user.ID == "" || (purpose == "verify" && user.EmailVerifiedAt != nil) || (purpose == "reset" && user.EmailVerifiedAt == nil) {
 			return nil
 		}
-		if purpose == "verify" {
-			var recent int64
-			if err := tx.Table("auth_tokens").Where("user_id = ? AND purpose = ? AND created_at > ?", userID, purpose, time.Now().UTC().Add(-verificationEmailCooldown)).Count(&recent).Error; err != nil {
-				return err
-			}
-			if recent > 0 {
-				return nil
-			}
+		var recent int64
+		if err := tx.Table("auth_tokens").Where("user_id = ? AND purpose = ? AND created_at > ?", userID, purpose, time.Now().UTC().Add(-authEmailCooldown)).Count(&recent).Error; err != nil {
+			return err
+		}
+		if recent > 0 {
+			return nil
 		}
 		if err := tx.Exec("DELETE FROM auth_tokens WHERE user_id = ? AND purpose = ?", userID, purpose).Error; err != nil {
 			return err
@@ -127,14 +219,27 @@ func issueAuthToken(db *gorm.DB, userID, email, purpose, origin string) error {
 	}
 	if issued {
 		sender := authMailSender
+		provider := safeMailProviderName(env("MAIL_PROVIDER", "mailpit"))
 		go func() {
+			// Keep the token valid after an ambiguous provider failure: the provider
+			// may have accepted the message before the connection timed out. The
+			// account cooldown allows a safe resend and expiry still bounds its life.
 			if sender(email, purpose, raw, origin) != nil {
-				// The failed token must not hold the resend cooldown.
-				_ = db.Exec("DELETE FROM auth_tokens WHERE user_id = ? AND purpose = ? AND token_hash = ?", userID, purpose, secretHash(raw)).Error
+				// Log only a fixed provider label; errors can contain recipient data.
+				slog.Error("transactional email delivery failed", "provider", provider)
 			}
 		}()
 	}
 	return nil
+}
+
+func safeMailProviderName(provider string) string {
+	switch provider {
+	case "mailpit", "gmail_api", "brevo":
+		return provider
+	default:
+		return "unknown"
+	}
 }
 
 func requestAuthToken(db *gorm.DB, purpose, origin string) gin.HandlerFunc {
@@ -147,6 +252,10 @@ func requestAuthToken(db *gorm.DB, purpose, origin string) gin.HandlerFunc {
 			return
 		}
 		email := strings.ToLower(strings.TrimSpace(input.Email))
+		if purpose == "reset" && strings.EqualFold(email, strings.TrimSpace(os.Getenv("DEMO_ACCOUNT_EMAIL"))) {
+			c.Status(http.StatusAccepted)
+			return
+		}
 		var user authUser
 		query := db.Table("users").Where("email = ? AND deleted_at IS NULL", email)
 		if purpose == "verify" {
@@ -158,6 +267,19 @@ func requestAuthToken(db *gorm.DB, purpose, origin string) gin.HandlerFunc {
 			_ = issueAuthToken(db, user.ID, user.Email, purpose, origin)
 		}
 		c.Status(http.StatusAccepted)
+	}
+}
+
+// The shared demo is public and its credentials are disclosed by the UI.
+// Keep its seeded financial records and credentials immutable to visitors.
+func protectDemoWrites() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		identity, ok := c.Get("auth")
+		if ok && strings.EqualFold(identity.(authContext).Email, strings.TrimSpace(os.Getenv("DEMO_ACCOUNT_EMAIL"))) && c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead && c.Request.URL.Path != "/api/auth/logout" && c.Request.URL.Path != "/api/auth/me" && c.Request.URL.Path != "/api/transactions/extract" {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "The shared demo account is read-only"})
+			return
+		}
+		c.Next()
 	}
 }
 
@@ -266,6 +388,10 @@ func confirmAuthToken(db *gorm.DB, purpose string) gin.HandlerFunc {
 func deleteAccount(db *gorm.DB, secure bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		identity := c.MustGet("auth").(authContext)
+		if strings.EqualFold(identity.Email, strings.TrimSpace(os.Getenv("DEMO_ACCOUNT_EMAIL"))) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "The shared demo account cannot be deleted"})
+			return
+		}
 		var input struct {
 			Password string `json:"password"`
 		}
@@ -311,15 +437,20 @@ func deleteAccount(db *gorm.DB, secure bool) gin.HandlerFunc {
 
 // Purges only explicitly deleted accounts, after their 30-day retention period.
 // Foreign keys remove their associated records atomically.
+const accountPurgeBatchSize = 25
+
 func purgeDeletedAccounts(db *gorm.DB) error {
-	return db.Exec("DELETE FROM users WHERE deleted_at IS NOT NULL AND deleted_at <= ?", time.Now().UTC().Add(-30*24*time.Hour)).Error
+	return db.Exec(`DELETE FROM users WHERE id IN (
+		SELECT id FROM users WHERE deleted_at IS NOT NULL AND deleted_at <= ?
+		ORDER BY deleted_at, id FOR UPDATE SKIP LOCKED LIMIT ?
+	)`, time.Now().UTC().Add(-30*24*time.Hour), accountPurgeBatchSize).Error
 }
 
 func startAccountPurge(db *gorm.DB) {
 	go func() {
 		for {
 			if err := purgeDeletedAccounts(db); err != nil {
-				fmt.Println("account retention cleanup failed")
+				slog.Error("background operation failed", "operation", "account_retention_cleanup")
 			}
 			time.Sleep(time.Hour)
 		}

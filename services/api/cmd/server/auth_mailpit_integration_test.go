@@ -49,10 +49,7 @@ func TestAuthMailpitEndToEnd(t *testing.T) {
 	if os.Getenv("TEST_MAILPIT") != "true" {
 		t.Skip("set TEST_MAILPIT=true to run the local Mailpit auth integration")
 	}
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set TEST_DATABASE_URL to a disposable PostgreSQL database")
-	}
+	dsn := testDatabaseURL(t)
 
 	apiURL := env("TEST_MAILPIT_API_URL", "http://127.0.0.1:8025/api/v1")
 	if err := validateLocalMailpitURL(apiURL); err != nil {
@@ -101,7 +98,7 @@ func TestAuthMailpitEndToEnd(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Cleanup(func() { gin.SetMode(oldGinMode) })
 	router := gin.New()
-	registerAuthRoutes(router, db, authMailpitOrigin, false)
+	registerAuthRoutes(router, db, authMailpitOrigin, false, true)
 
 	testID, err := uuid.NewRandom()
 	if err != nil {

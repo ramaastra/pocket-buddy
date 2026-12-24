@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: pocket-buddy-api
+    runtime: docker
+    plan: free
+    autoDeployTrigger: off
+    rootDir: services/api
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: PORT
+        value: "8080"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: PUBLIC_REGISTRATION_ENABLED
+        value: "false"
+      - key: DATABASE_URL
+        sync: false
+      - key: WEB_ORIGIN
+        # Production frontend origin: https://pocketbuddy.ramaastra.workers.dev
+        sync: false
+      - key: MAIL_PROVIDER
+        value: brevo
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_SENDER_EMAIL
+        sync: false
+      - key: BREVO_SENDER_NAME
+        value: Pocket Buddy
+      - key: DEMO_ACCOUNT_EMAIL
+        sync: false
+      - key: DEMO_ACCOUNT_PASSWORD
+        sync: false

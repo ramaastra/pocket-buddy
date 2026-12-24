@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -14,6 +17,7 @@ import (
 	"github.com/golang-migrate/migrate/v4"
 	postgresmigrate "github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
+	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -49,16 +53,27 @@ type Transaction struct {
 }
 
 func main() {
+	if os.Getenv("APP_ENV") == "production" {
+		if !strings.HasPrefix(env("WEB_ORIGIN", ""), "https://") || env("COOKIE_SECURE", "") != "true" {
+			log.Fatal("production requires an HTTPS WEB_ORIGIN and COOKIE_SECURE=true")
+		}
+		if !strings.Contains(env("DATABASE_URL", ""), "sslmode=require") && !strings.Contains(env("DATABASE_URL", ""), "sslmode=verify-full") {
+			log.Fatal("production DATABASE_URL must require TLS")
+		}
+		if err := validateProductionMailConfig(); err != nil {
+			log.Fatal(err)
+		}
+	}
 	dsn := env("DATABASE_URL", "postgres://pocket_buddy:local_dev_only@localhost:5432/pocket_buddy?sslmode=disable")
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		log.Fatalf("connect to PostgreSQL: %v", err)
+		log.Fatal("database connection failed")
 	}
 	if err := runMigrations(dsn); err != nil {
-		log.Fatal(err)
+		log.Fatal("database migration failed")
 	}
 	if err := seedDemoAccount(db, os.Getenv("DEMO_ACCOUNT_EMAIL"), os.Getenv("DEMO_ACCOUNT_PASSWORD")); err != nil {
-		log.Fatal("provision demo account: ", err)
+		log.Fatal("demo account provisioning failed")
 	}
 
 	startTransactionPurge(db)
@@ -67,26 +82,117 @@ func main() {
 	// Request URLs can contain financial search terms; avoid access logs.
 	r := gin.New()
 	r.Use(gin.CustomRecovery(func(c *gin.Context, _ interface{}) {
-		log.Print("request failed unexpectedly")
+		slog.Error("request failed unexpectedly", "request_id", c.GetString("request_id"), "route", c.FullPath())
 		c.AbortWithStatus(http.StatusInternalServerError)
 	}))
+	r.Use(requestCorrelation())
 	if err := r.SetTrustedProxies(nil); err != nil {
 		log.Fatalf("disable proxy header trust until trusted proxies are configured: %v", err)
 	}
+	r.Use(apiSecurityHeaders(os.Getenv("APP_ENV") == "production"))
 	corsConfig := cors.DefaultConfig()
 	corsConfig.AllowOrigins = []string{env("WEB_ORIGIN", "http://localhost:3000")}
 	corsConfig.AllowCredentials = true
 	corsConfig.AllowMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 	corsConfig.AllowHeaders = []string{"Origin", "Content-Type", "Accept", "X-CSRF-Token"}
 	r.Use(cors.New(corsConfig))
-	r.GET("/api/health", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "pocket-buddy-api"}) })
+	r.GET("/api/live", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "pocket-buddy-api"}) })
+	r.GET("/api/health", databaseReadiness(db))
+	r.GET("/api/version", versionHandler())
 
 	webOrigin := env("WEB_ORIGIN", "http://localhost:3000")
 	secureCookies := env("COOKIE_SECURE", fmt.Sprintf("%t", strings.HasPrefix(webOrigin, "https://"))) == "true"
-	registerAuthRoutes(r, db, webOrigin, secureCookies)
+	registerAuthRoutes(r, db, webOrigin, secureCookies, publicRegistrationEnabled())
 	registerProfileRoutes(r, db, webOrigin)
 	if err := r.Run(":" + env("PORT", "8080")); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func requestCorrelation() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		requestID := uuid.NewString()
+		c.Set("request_id", requestID)
+		c.Header("X-Request-ID", requestID)
+		c.Next()
+		if c.Writer.Status() >= http.StatusInternalServerError {
+			slog.Error("http request failed", "request_id", requestID, "method", c.Request.Method, "route", c.FullPath(), "status", c.Writer.Status())
+		}
+	}
+}
+
+func versionHandler() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		revision := os.Getenv("RENDER_GIT_COMMIT")
+		if revision == "" {
+			revision = "unknown"
+		}
+		c.JSON(http.StatusOK, gin.H{"revision": revision})
+	}
+}
+
+func publicRegistrationEnabled() bool {
+	value, configured := os.LookupEnv("PUBLIC_REGISTRATION_ENABLED")
+	if !configured || strings.TrimSpace(value) == "" {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV"))) {
+		case "", "development", "dev", "test":
+			return true
+		default:
+			return false
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(value), "true")
+}
+
+func databaseReadiness(db *gorm.DB) gin.HandlerFunc {
+	return databaseReadinessWithPing(func(ctx context.Context) error {
+		sqlDB, err := db.DB()
+		if err != nil {
+			return err
+		}
+		return sqlDB.PingContext(ctx)
+	})
+}
+
+func databaseReadinessWithPing(ping func(context.Context) error) gin.HandlerFunc {
+	var state struct {
+		sync.Mutex
+		checkedAt time.Time
+		ready     bool
+	}
+	return func(c *gin.Context) {
+		state.Lock()
+		if state.checkedAt.IsZero() || time.Since(state.checkedAt) >= 5*time.Second {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+			state.ready = ping(ctx) == nil
+			cancel()
+			state.checkedAt = time.Now()
+		}
+		ready := state.ready
+		state.Unlock()
+		if !ready {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "service": "pocket-buddy-api"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "pocket-buddy-api"})
+	}
+}
+
+func apiSecurityHeaders(production bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		header := c.Writer.Header()
+		header.Set("Cache-Control", "no-store")
+		header.Add("Vary", "Cookie")
+		header.Add("Vary", "Authorization")
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("Referrer-Policy", "no-referrer")
+		header.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		header.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		if production {
+			header.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		c.Next()
 	}
 }
 
@@ -170,7 +276,7 @@ func refuseUnversionedApplicationSchema(db *sql.DB) error {
 func startTransactionPurge(db *gorm.DB) {
 	run := func() {
 		if err := purgeExpiredTransactions(db, time.Now().UTC()); err != nil {
-			log.Printf("transaction retention cleanup failed: %v", err)
+			slog.Error("background operation failed", "operation", "transaction_retention_cleanup")
 		}
 	}
 	run()
