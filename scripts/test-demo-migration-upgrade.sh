@@ -232,14 +232,14 @@ verify_registered_api() {
 	for route in auth/me categories 'transactions?limit=100&page=1' budgets recurring settings; do
 		local status response
 		response="$temp_root/registered-get.json"
-		status="$(curl --silent --output "$response" --write-out '%{http_code}' --header "Cookie: $cookie" "$base/$route")"
+		status="$(curl --silent --output "$response" --write-out '%{http_code}' --cookie "$cookie" "$base/$route")"
 		[[ "$status" == '200' ]] || { echo "registered-user GET $route returned HTTP $status: $(cat "$response")" >&2; exit 1; }
 	done
 	echo 'PASS registered session authenticates and reads transactions, categories, budgets, recurring records, and settings'
 	local write_status
 	write_status="$(curl --silent --output "$temp_root/registered-write.json" --write-out '%{http_code}' \
 		--request POST --header 'Origin: http://localhost:3000' --header 'Content-Type: application/json' \
-		--header 'X-CSRF-Token: synthetic-registered-csrf' --header "Cookie: $cookie" \
+		--header 'X-CSRF-Token: synthetic-registered-csrf' --cookie "$cookie" \
 		--data "{\"description\":\"Migration rehearsal write\",\"kind\":\"expense\",\"amount\":901,\"date\":\"$(date -u +%F)\",\"categoryId\":\"21000000-0000-4000-8000-000000000002\",\"merchant\":\"\",\"note\":\"\"}" \
 		"$base/transactions")"
 	[[ "$write_status" == '201' ]] || { echo "registered-user transaction write returned HTTP $write_status" >&2; exit 1; }
