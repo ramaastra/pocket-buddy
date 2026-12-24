@@ -258,6 +258,7 @@ jobs:
           --expected-revision "$RELEASE_SHA"
           --expected-api-revision "$API_REVISION"
           --timeout-seconds 180 --interval-seconds 5 --request-timeout-seconds 5
+          --frontend-timeout-seconds 180 --frontend-attempts 60 --frontend-interval-seconds 5
 
       - name: Publish deployment result
         if: always()

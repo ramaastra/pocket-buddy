@@ -44,6 +44,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("CF-Ray", "test-ray-transient")
                 self.end_headers()
                 return
+        if owner.mode in {"web-stale-root", "web-always-stale-root"} and owner.kind == "web" and self.path == "/":
+            owner.root_hits += 1
         if owner.mode == "web-cloudflare-403" and owner.kind == "web" and self.path == "/":
             self.send_response(403)
             self.send_header("Server", "cloudflare")
@@ -84,7 +86,9 @@ class Handler(BaseHTTPRequestHandler):
             enabled = owner.mode == "registration-enabled"
             self._respond(200, json.dumps({"publicRegistrationEnabled": enabled}).encode())
         elif self.path == "/" and owner.kind == "web":
-            self._respond(200, f'<html><head><meta name="pocket-buddy-release" content="{REVISION}"></head></html>'.encode(), "text/html")
+            stale = owner.mode == "web-always-stale-root" or (owner.mode == "web-stale-root" and owner.root_hits == 1)
+            release = "b" * 40 if stale else REVISION
+            self._respond(200, f'<html><head><meta name="pocket-buddy-release" content="{release}"></head></html>'.encode(), "text/html")
         elif owner.kind == "web" and self.path.startswith("/api/"):
             owner.proxy_hits += 1
             self._respond(404, b'{"error":"not found"}')
@@ -272,6 +276,25 @@ class ProductionSmokeTests(unittest.TestCase):
             self.assertIn("cf-ray=test-ray-transient", result.stderr)
         finally:
             warming.close()
+
+    def test_stale_frontend_revision_is_retried_until_exact_release_is_served(self):
+        warming = SmokeServer("web", "web-stale-root")
+        try:
+            result = self.run_smoke_revisions(web_origin=warming.origin, frontend_attempts=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertGreaterEqual(warming.root_hits, 2)
+        finally:
+            warming.close()
+
+    def test_persistently_stale_frontend_revision_still_fails_closed(self):
+        stale = SmokeServer("web", "web-always-stale-root")
+        try:
+            result = self.run_smoke_revisions(web_origin=stale.origin, frontend_attempts=2)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("frontend HTML does not identify the expected release revision", result.stderr)
+            self.assertEqual(stale.root_hits, 2)
+        finally:
+            stale.close()
 
     def test_cloudflare_403_is_diagnosed_and_never_retried_or_accepted(self):
         blocked = SmokeServer("web", "web-cloudflare-403")
