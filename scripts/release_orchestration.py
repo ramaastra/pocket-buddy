@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -14,16 +15,14 @@ from typing import Any
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REQUIRED_CHECKS = ("Quality gates", "Secret scan")
-LEGACY_PRODUCTION_BRANCH = "feat/production-deployment-readiness"
-RELEASE_BRANCHES = (LEGACY_PRODUCTION_BRANCH, "master")
+PRODUCTION_BRANCH = "master"
 
 
 def active_release_branch(configured_branch: str | None) -> str:
-    """Resolve the one authorized production branch, defaulting to today's branch."""
-    branch = configured_branch or LEGACY_PRODUCTION_BRANCH
-    if branch not in RELEASE_BRANCHES:
-        raise ValueError("production release branch must be master or the current production branch")
-    return branch
+    """Require explicit authorization for the sole production branch."""
+    if configured_branch != PRODUCTION_BRANCH:
+        raise ValueError("PRODUCTION_RELEASE_BRANCH must be set to master")
+    return PRODUCTION_BRANCH
 
 
 def release_sha_from_event(
@@ -94,7 +93,6 @@ def main() -> int:
     event_parser.add_argument("--event-path", required=True)
     event_parser.add_argument("--event-name", required=True)
     event_parser.add_argument("--repository", required=True)
-    event_parser.add_argument("--branch", required=True)
     event_parser.add_argument("--release-sha")
     checks_parser = commands.add_parser("checks")
     checks_parser.add_argument("--file", required=True)
@@ -107,7 +105,7 @@ def main() -> int:
     try:
         if args.command == "event":
             payload = json.loads(Path(args.event_path).read_text())
-            branch = active_release_branch(args.branch)
+            branch = active_release_branch(os.environ.get("PRODUCTION_RELEASE_BRANCH"))
             print(f"release_sha={release_sha_from_event(payload, args.event_name, args.repository, branch, args.release_sha)}")
         elif args.command == "checks":
             payload = json.loads(Path(args.file).read_text())

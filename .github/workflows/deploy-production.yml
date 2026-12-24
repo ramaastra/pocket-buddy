@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - master
-      - feat/production-deployment-readiness
   workflow_dispatch:
 
 permissions:
@@ -21,12 +20,21 @@ jobs:
     if: >-
       vars.ENABLE_PRODUCTION_DEPLOYMENT == 'true' &&
       vars.ENABLE_RENDER_DEPLOY_HOOK == 'true' &&
-      github.ref == format('refs/heads/{0}', vars.PRODUCTION_RELEASE_BRANCH || 'feat/production-deployment-readiness')
+      github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    env:
-      RELEASE_BRANCH: ${{ vars.PRODUCTION_RELEASE_BRANCH || 'feat/production-deployment-readiness' }}
     steps:
+      - name: Fail closed unless master is explicitly authorized
+        shell: bash
+        env:
+          PRODUCTION_RELEASE_BRANCH: ${{ vars.PRODUCTION_RELEASE_BRANCH }}
+        run: |
+          set -euo pipefail
+          if [[ "$PRODUCTION_RELEASE_BRANCH" != master ]]; then
+            echo 'PRODUCTION_RELEASE_BRANCH must be set to master; release blocked.' >&2
+            exit 1
+          fi
+
       - name: Check out the exact protected release
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -42,13 +50,13 @@ jobs:
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_SHA: ${{ github.sha }}
           EVENT_PATH: ${{ github.event_path }}
-          RELEASE_BRANCH: ${{ env.RELEASE_BRANCH }}
+          PRODUCTION_RELEASE_BRANCH: ${{ vars.PRODUCTION_RELEASE_BRANCH }}
         run: |
           set -euo pipefail
-          branch="$RELEASE_BRANCH"
+          branch=master
           resolved_sha="$(python3 scripts/release_orchestration.py event \
             --event-path "$EVENT_PATH" --event-name "$EVENT_NAME" \
-            --repository "$RELEASE_REPOSITORY" --branch "$branch" \
+            --repository "$RELEASE_REPOSITORY" \
             --release-sha "$RELEASE_SHA" | sed -n 's/^release_sha=//p')"
           if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ || "$RELEASE_SHA" != "$resolved_sha" ]]; then
             echo 'release SHA must match the protected-branch push event' >&2
@@ -104,7 +112,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          branch="$RELEASE_BRANCH"
+          branch=master
           git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
             "+refs/heads/$branch:refs/remotes/origin/$branch"
           if [[ "$RELEASE_SHA" != "$(git rev-parse "refs/remotes/origin/$branch")" ]]; then
@@ -156,7 +164,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          branch="$RELEASE_BRANCH"
+          branch=master
           git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
             "+refs/heads/$branch:refs/remotes/origin/$branch"
           if [[ "$RELEASE_SHA" != "$(git rev-parse "refs/remotes/origin/$branch")" ]]; then
@@ -205,7 +213,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          branch="$RELEASE_BRANCH"
+          branch=master
           check_branch_tip() {
             git fetch --no-tags https://github.com/"$RELEASE_REPOSITORY".git \
               "+refs/heads/$branch:refs/remotes/origin/$branch"
